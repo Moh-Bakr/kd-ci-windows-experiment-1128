@@ -331,6 +331,10 @@ func reasonLine(err error) string {
 	if f.Errno != 0 && f.Errno < 1<<20 {
 		line += ":E" + strconv.FormatUint(uint64(f.Errno), 10)
 	}
+	var pe *parentEnvError
+	if f.Code == "PARENT_ENV" && errors.As(f.Err, &pe) {
+		line += ":" + sanitizeEnvKey(pe.Key)
+	}
 	return line
 }
 
@@ -410,13 +414,65 @@ func (r *Runner) makeChildHomes() error {
 	return nil
 }
 func (r *Runner) checkEnvironment() error { return validateParentEnv(os.Environ()) }
+
+// parentEnvError names the offending inherited variable. Only the NAME is kept, never the value.
+type parentEnvError struct{ Key string }
+
+func (e *parentEnvError) Error() string { return "unexpected inherited environment" }
+
+// envEntryKey splits "K=V". A leading '=' belongs to the key (Windows per-drive cwd
+// pseudo-variables such as "=C:=C:\dir"), so the separator is searched after index 0 then.
+func envEntryKey(p string) (key, val string) {
+	from := 0
+	if strings.HasPrefix(p, "=") {
+		from = 1
+	}
+	i := strings.IndexByte(p[from:], '=')
+	if i < 0 {
+		return p, ""
+	}
+	return p[:from+i], p[from+i+1:]
+}
+
+// isDriveCwdEntry matches exactly the Windows per-drive current-directory pseudo-variable:
+// key "=X:" (X an ASCII letter) and a value that is an absolute path on that same drive.
+func isDriveCwdEntry(key, val string) bool {
+	if len(key) != 3 || key[0] != '=' || key[2] != ':' || !isASCIILetter(key[1]) {
+		return false
+	}
+	if len(val) < 3 || val[1] != ':' || val[2] != '\\' || !strings.EqualFold(val[:1], key[1:2]) {
+		return false
+	}
+	return !strings.ContainsAny(val, "\x00\r\n")
+}
+
+func isASCIILetter(b byte) bool { return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' }
+
+// sanitizeEnvKey keeps only [A-Z0-9_=:] of the upper-cased name, at most 64 characters.
+func sanitizeEnvKey(k string) string {
+	var b strings.Builder
+	for _, c := range []byte(strings.ToUpper(k)) {
+		if c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '=' || c == ':' {
+			b.WriteByte(c)
+			if b.Len() == 64 {
+				break
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return "UNNAMED"
+	}
+	return b.String()
+}
+
 func validateParentEnv(env []string) error {
 	allowed := map[string]bool{"PATH": true, "SYSTEMROOT": true, "WINDIR": true, "TEMP": true, "TMP": true}
 	for _, p := range env {
-		k, _, _ := strings.Cut(p, "=")
-		if !allowed[strings.ToUpper(k)] {
-			return errors.New("unexpected inherited environment")
+		k, v := envEntryKey(p)
+		if isDriveCwdEntry(k, v) || allowed[strings.ToUpper(k)] {
+			continue
 		}
+		return &parentEnvError{Key: sanitizeEnvKey(k)}
 	}
 	return nil
 }
@@ -818,6 +874,8 @@ const (
 // planner stage). Any of them fails the planner stage; none is ever a skip-as-pass.
 const (
 	reasonDepsLockfile   = "PLANNER_LOCKFILE_MISSING"
+	reasonDepsChanged    = "PLANNER_LOCKFILE_CHANGED"
+	reasonDepsNPMRC      = "PLANNER_NPMRC_REFUSED"
 	reasonDepsSetup      = "PLANNER_DEPS_SETUP"
 	reasonDepsRefused    = "PLANNER_DEPS_REFUSED"
 	reasonDepsTimeout    = "PLANNER_DEPS_TIMEOUT"
@@ -881,6 +939,18 @@ func (r *Runner) plannerDeps(limit time.Duration) Subrecord {
 		if e != nil || !st.Mode().IsRegular() || process.IsLinkMode(st.Mode()) {
 			return fail(reasonDepsLockfile, nil)
 		}
+	}
+	// Re-bind both files to the verified inventory immediately before npm ci (the tree was
+	// verified earlier, other stages ran since), and refuse any project .npmrc.
+	for _, f := range []string{"package.json", "package-lock.json"} {
+		want, listed := r.inv.Files["planner/"+f]
+		h, _, e := hashFile(filepath.Join(r.source, "planner", f), r.inv.Limits.MaxFileBytes)
+		if !listed || e != nil || h != want {
+			return fail(reasonDepsChanged, nil)
+		}
+	}
+	if _, e := os.Lstat(filepath.Join(r.source, "planner", ".npmrc")); !errors.Is(e, fs.ErrNotExist) {
+		return fail(reasonDepsNPMRC, nil)
 	}
 	budget := plannerDepsBudget
 	if budget > limit {

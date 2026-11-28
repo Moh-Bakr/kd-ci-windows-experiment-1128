@@ -1424,6 +1424,51 @@ func TestParseNativeArchOutcomes(t *testing.T) {
 	}
 }
 
+func TestParentEnvDriveCwdPseudoVariables(t *testing.T) {
+	base := []string{"PATH=x", "SystemRoot=C:\\Windows", "windir=C:\\Windows", "TEMP=C:\\t", "Tmp=C:\\t"}
+	for _, ok := range [][]string{
+		{"=C:=C:\\Users\\runner\\work"}, {"=c:=C:\\x"}, {"=D:=D:\\"}, {"=C:=C:\\a", "=D:=D:\\b"},
+	} {
+		if e := validateParentEnv(append(append([]string{}, base...), ok...)); e != nil {
+			t.Fatalf("drive cwd pseudo-variable %q refused: %v", ok, e)
+		}
+	}
+	for _, tc := range []struct{ entry, key string }{
+		{"=C:=D:\\x", "=C:"}, {"=C:=C:relative", "=C:"}, {"=C:=C:", "=C:"}, {"=C:=\\\\srv\\share", "=C:"},
+		{"=C:=C:/fwd", "=C:"}, {"=CC:=C:\\x", "=CC:"}, {"=1:=1:\\x", "=1:"}, {"=C=C:\\x", "=C"},
+		{"=ExitCode=00000000", "=EXITCODE"}, {"=C:", "=C:"}, {"=", "="}, {"=:=C:\\x", "=:"},
+		{"", "UNNAMED"}, {"C:=C:\\x", "C:"}, {"=C:=C:\\x\ny", "=C:"}, {"GITHUB_TOKEN=ghp_secretvalue", "GITHUB_TOKEN"},
+		{"=Z:=Y:\\x", "=Z:"},
+	} {
+		e := validateParentEnv(append(append([]string{}, base...), tc.entry))
+		var pe *parentEnvError
+		if !errors.As(e, &pe) || pe.Key != tc.key {
+			t.Fatalf("entry %q: err=%v want key %q", tc.entry, e, tc.key)
+		}
+	}
+}
+
+func TestParentEnvRefusalLineNamesKeyOnly(t *testing.T) {
+	line := regexp.MustCompile(`^DRIVER_SETUP_REFUSAL:PARENT_ENV:[A-Z0-9_=:]{1,64}$`)
+	for _, tc := range []struct{ entry, want string }{
+		{"GITHUB_TOKEN=ghp_secretvalue", "DRIVER_SETUP_REFUSAL:PARENT_ENV:GITHUB_TOKEN"},
+		{"npm_config_x=v", "DRIVER_SETUP_REFUSAL:PARENT_ENV:NPM_CONFIG_X"},
+		{"=ExitCode=0000", "DRIVER_SETUP_REFUSAL:PARENT_ENV:=EXITCODE"},
+		{"a-b.c d=1", "DRIVER_SETUP_REFUSAL:PARENT_ENV:ABCD"},
+		{"\u00e9\u00e8=1", "DRIVER_SETUP_REFUSAL:PARENT_ENV:UNNAMED"},
+		{strings.Repeat("A", 200) + "=1", "DRIVER_SETUP_REFUSAL:PARENT_ENV:" + strings.Repeat("A", 64)},
+	} {
+		got := reasonLine(refuse("PARENT_ENV", validateParentEnv([]string{"PATH=x", tc.entry})))
+		if got != tc.want || !line.MatchString(got) || strings.Contains(got, "secret") || strings.Contains(got, "ghp_") {
+			t.Fatalf("entry %q: %q want %q", tc.entry, got, tc.want)
+		}
+	}
+	// Other codes never get a key suffix, even with a parentEnvError wrapped.
+	if got := reasonLine(refuse("TOOL_PATH", &parentEnvError{Key: "X"})); got != "DRIVER_SETUP_REFUSAL:TOOL_PATH" {
+		t.Fatal(got)
+	}
+}
+
 func TestRefusalLinesAreFixedAndPathFree(t *testing.T) {
 	if got := reasonLine(refuse("RECEIPT_ACL", errors.New(`C:\secret\path`))); got != "DRIVER_SETUP_REFUSAL:RECEIPT_ACL" {
 		t.Fatal(got)
@@ -1469,7 +1514,7 @@ func writeReceipt(t *testing.T, e *acqEnv, mut func(map[string]any)) {
 // Every driver setup refusal prints one fixed, path-free reason line and keeps the same
 // line in the minimal bootstrap-side record (written even though no ledger can be).
 func TestEverySetupRefusalCarriesAFixedReasonAndRecord(t *testing.T) {
-	line := regexp.MustCompile(`^DRIVER_SETUP_REFUSAL:[A-Z0-9_]+(:E[0-9]+)?$`)
+	line := regexp.MustCompile(`^DRIVER_SETUP_REFUSAL:[A-Z0-9_]+(:E[0-9]+|:[A-Z0-9_=:]{1,64})?$`)
 	clearEnv := func(t *testing.T) {
 		saved := os.Environ()
 		os.Clearenv()
@@ -1514,7 +1559,11 @@ func TestEverySetupRefusalCarriesAFixedReasonAndRecord(t *testing.T) {
 			writeReceipt(t, e, nil)
 			_ = os.WriteFile(filepath.Join(e.root, "ledger.json"), []byte("{}"), 0600)
 		}},
-		{"PARENT_ENV", func(t *testing.T, e *acqEnv) { writeReceipt(t, e, nil); t.Setenv("KD_UNEXPECTED_VARIABLE", "1") }},
+		{"PARENT_ENV", func(t *testing.T, e *acqEnv) {
+			writeReceipt(t, e, nil)
+			clearEnv(t)
+			t.Setenv("KD_UNEXPECTED_VARIABLE", "1")
+		}},
 		{"TOOL_PATH", func(t *testing.T, e *acqEnv) { writeReceipt(t, e, nil); clearEnv(t) }},
 		{"GIT_BINDING", func(t *testing.T, e *acqEnv) {
 			e.r.A.Go, e.r.A.Node, e.r.A.Git = tool(t, e, "go", "g"), tool(t, e, "node", "n"), tool(t, e, "git", "x")
@@ -1535,6 +1584,9 @@ func TestEverySetupRefusalCarriesAFixedReasonAndRecord(t *testing.T) {
 			tc.setup(t, e)
 			err := e.r.execute()
 			want := "DRIVER_SETUP_REFUSAL:" + tc.code
+			if tc.code == "PARENT_ENV" {
+				want += ":KD_UNEXPECTED_VARIABLE"
+			}
 			if got := reasonLine(err); got != want || !line.MatchString(got) {
 				t.Fatalf("reason line %q want %q (err=%v)", got, want, err)
 			}
@@ -1924,5 +1976,61 @@ func TestPlannerDepsRequiresTheCommittedLockfileAndNeverCreatesOne(t *testing.T)
 		if _, err := os.Lstat(filepath.Join(src, "planner", drop)); err == nil {
 			t.Fatalf("%s was invented", drop)
 		}
+	}
+}
+
+func TestPlannerDepsRebindsLockfilesToInventoryAndRefusesNpmrc(t *testing.T) {
+	good := map[string]string{"package.json": "{\"a\":1}\n", "package-lock.json": "{\"b\":2}\n"}
+	setup := func(mutate func(src string)) (*acqEnv, Subrecord) {
+		e := newAcq(t)
+		src := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(src, "planner"), 0700)
+		for f, c := range good {
+			_ = os.WriteFile(filepath.Join(src, "planner", f), []byte(c), 0600)
+			e.r.inv.Files["planner/"+f] = sum([]byte(c))
+		}
+		e.r.source = src
+		if mutate != nil {
+			mutate(src)
+		}
+		return e, e.r.plannerDeps(time.Hour)
+	}
+	if e, sub := setup(nil); sub.State == "FAIL" && (sub.Reason == "PLANNER_LOCKFILE_CHANGED" || sub.Reason == "PLANNER_NPMRC_REFUSED") || len(e.specs) != 1 {
+		t.Fatalf("matching files must reach npm ci: %+v specs=%d", sub, len(e.specs))
+	}
+	for name, tc := range map[string]struct {
+		mutate func(src string)
+		reason string
+	}{
+		"package.json changed": {func(s string) { _ = os.WriteFile(filepath.Join(s, "planner", "package.json"), []byte("{}"), 0600) }, "PLANNER_LOCKFILE_CHANGED"},
+		"lockfile changed":     {func(s string) { _ = os.WriteFile(filepath.Join(s, "planner", "package-lock.json"), []byte("{}"), 0600) }, "PLANNER_LOCKFILE_CHANGED"},
+		"lockfile appended": {func(s string) {
+			f, _ := os.OpenFile(filepath.Join(s, "planner", "package-lock.json"), os.O_APPEND|os.O_WRONLY, 0600)
+			_, _ = f.WriteString(" ")
+			_ = f.Close()
+		}, "PLANNER_LOCKFILE_CHANGED"},
+		".npmrc file": {func(s string) {
+			_ = os.WriteFile(filepath.Join(s, "planner", ".npmrc"), []byte("registry=https://x/\n"), 0600)
+		}, "PLANNER_NPMRC_REFUSED"},
+		".npmrc empty":         {func(s string) { _ = os.WriteFile(filepath.Join(s, "planner", ".npmrc"), nil, 0600) }, "PLANNER_NPMRC_REFUSED"},
+		".npmrc dir":           {func(s string) { _ = os.Mkdir(filepath.Join(s, "planner", ".npmrc"), 0700) }, "PLANNER_NPMRC_REFUSED"},
+		".npmrc dangling link": {func(s string) { _ = os.Symlink("nowhere", filepath.Join(s, "planner", ".npmrc")) }, "PLANNER_NPMRC_REFUSED"},
+	} {
+		e, sub := setup(tc.mutate)
+		if sub.State != "FAIL" || sub.Reason != tc.reason || sub.Outcome != nil || len(e.specs) != 0 {
+			t.Fatalf("%s: %+v specs=%d", name, sub, len(e.specs))
+		}
+	}
+	// A file missing from the inventory is refused too.
+	e := newAcq(t)
+	src := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(src, "planner"), 0700)
+	for f, c := range good {
+		_ = os.WriteFile(filepath.Join(src, "planner", f), []byte(c), 0600)
+	}
+	delete(e.r.inv.Files, "planner/package-lock.json")
+	e.r.source = src
+	if sub := e.r.plannerDeps(time.Hour); sub.Reason != "PLANNER_LOCKFILE_CHANGED" || len(e.specs) != 0 {
+		t.Fatalf("unlisted lockfile: %+v", sub)
 	}
 }

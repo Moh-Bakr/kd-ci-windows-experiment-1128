@@ -357,8 +357,8 @@ jobs:
             if((Test-Path -LiteralPath $diagFile -PathType Leaf) -and -not ((Get-Item -LiteralPath $diagFile -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){
               $diagStream=[IO.File]::Open($diagFile,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete));try{$diagBuffer=[byte[]]::new(256);$diagRead=$diagStream.Read($diagBuffer,0,256)}finally{$diagStream.Dispose()}
               $diagLast=@([Text.Encoding]::ASCII.GetString($diagBuffer,0,$diagRead) -split "`n"|Where-Object{$_.Trim() -ne ''})|Select-Object -Last 1
-              $diagReason=([string]$diagLast) -creplace '[^A-Z0-9_:]',''
-              if($diagReason.Length -gt 80){$diagReason=$diagReason.Substring(0,80)}
+              $diagReason=([string]$diagLast) -creplace '[^A-Z0-9_=:]',''
+              if($diagReason.Length -gt 100){$diagReason=$diagReason.Substring(0,100)}
               if($diagReason -eq ''){$diagReason='EMPTY'}
             }
           }catch{$diagReason='UNREADABLE'}
