@@ -1448,6 +1448,62 @@ func TestParentEnvDriveCwdPseudoVariables(t *testing.T) {
 	}
 }
 
+func TestParentEnvOSArchVariables(t *testing.T) {
+	base := []string{"PATH=x", "SystemRoot=C:\\Windows", "windir=C:\\Windows", "TEMP=C:\\t", "Tmp=C:\\t"}
+	for _, ok := range [][]string{
+		{"PROCESSOR_ARCHITECTURE=ARM64"},
+		{"PROCESSOR_ARCHITECTURE=AMD64"},
+		{"PROCESSOR_ARCHITECTURE=x86"},
+		{"PROCESSOR_ARCHITECTURE=X86"},
+		{"PROCESSOR_ARCHITECTURE=IA64"},
+		{"PROCESSOR_ARCHITECTURE=arm64"},
+		{"PROCESSOR_ARCHITEW6432=AMD64"},
+		{"PROCESSOR_ARCHITEW6432=ARM64"},
+		{"processor_architecture=ARM64"},
+		{"processor_architew6432=x86"},
+		{"PROCESSOR_ARCHITECTURE=ARM64", "PROCESSOR_ARCHITEW6432=AMD64"},
+	} {
+		if e := validateParentEnv(append(append([]string{}, base...), ok...)); e != nil {
+			t.Fatalf("OS arch variable %q refused: %v", ok, e)
+		}
+	}
+	for _, tc := range []struct{ entry, key string }{
+		{"PROCESSOR_ARCHITECTURE=", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE=ARM64 ", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE= ARM64", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE=ARM64\n", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE=ARM64\r", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE=ARM64\x00", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE=MIPS", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE=ARM64;calc", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITEW6432=", "PROCESSOR_ARCHITEW6432"},
+		{"PROCESSOR_ARCHITEW6432=MIPS", "PROCESSOR_ARCHITEW6432"},
+		{"PROCESSOR_ARCHITEW6432=AMD64\n", "PROCESSOR_ARCHITEW6432"},
+		{"PROCESSOR_IDENTIFIER=ARMv8 (64-bit) Family 8", "PROCESSOR_IDENTIFIER"},
+		{"PROCESSOR_LEVEL=8", "PROCESSOR_LEVEL"},
+		{"PROCESSOR_REVISION=0001", "PROCESSOR_REVISION"},
+		{"NUMBER_OF_PROCESSORS=4", "NUMBER_OF_PROCESSORS"},
+		{"PROCE\u017fSOR_ARCHITECTURE=ARM64", "PROCESSOR_ARCHITECTURE"},
+		{"PROCESSOR_ARCHITECTURE=\u0131A64", "PROCESSOR_ARCHITECTURE"},
+	} {
+		e := validateParentEnv(append(append([]string{}, base...), tc.entry))
+		var pe *parentEnvError
+		if !errors.As(e, &pe) || pe.Key != tc.key {
+			t.Fatalf("entry %q: err=%v want key %q", tc.entry, e, tc.key)
+		}
+	}
+	// OS-injected architecture variables are never forwarded to child processes.
+	t.Setenv("PROCESSOR_ARCHITECTURE", "ARM64")
+	t.Setenv("PROCESSOR_ARCHITEW6432", "AMD64")
+	r := Runner{result: t.TempDir()}
+	got := r.childEnv()
+	for _, forbidden := range []string{"PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"} {
+		if _, exists := got[forbidden]; exists {
+			t.Fatalf("childEnv must not forward %s: %+v", forbidden, got)
+		}
+	}
+}
+
 func TestParentEnvRefusalLineNamesKeyOnly(t *testing.T) {
 	line := regexp.MustCompile(`^DRIVER_SETUP_REFUSAL:PARENT_ENV:[A-Z0-9_=:]{1,64}$`)
 	for _, tc := range []struct{ entry, want string }{
@@ -1995,7 +2051,7 @@ func TestPlannerDepsRebindsLockfilesToInventoryAndRefusesNpmrc(t *testing.T) {
 		}
 		return e, e.r.plannerDeps(time.Hour)
 	}
-	if e, sub := setup(nil); sub.State == "FAIL" && (sub.Reason == "PLANNER_LOCKFILE_CHANGED" || sub.Reason == "PLANNER_NPMRC_REFUSED") || len(e.specs) != 1 {
+	if e, sub := setup(nil); sub.State == "FAIL" && (sub.Reason == "PLANNER_LOCKFILE_CHANGED" || sub.Reason == "PLANNER_NPMRC_REFUSED" || sub.Reason == "PLANNER_SHRINKWRAP_REFUSED") || len(e.specs) != 1 {
 		t.Fatalf("matching files must reach npm ci: %+v specs=%d", sub, len(e.specs))
 	}
 	for name, tc := range map[string]struct {
@@ -2015,6 +2071,12 @@ func TestPlannerDepsRebindsLockfilesToInventoryAndRefusesNpmrc(t *testing.T) {
 		".npmrc empty":         {func(s string) { _ = os.WriteFile(filepath.Join(s, "planner", ".npmrc"), nil, 0600) }, "PLANNER_NPMRC_REFUSED"},
 		".npmrc dir":           {func(s string) { _ = os.Mkdir(filepath.Join(s, "planner", ".npmrc"), 0700) }, "PLANNER_NPMRC_REFUSED"},
 		".npmrc dangling link": {func(s string) { _ = os.Symlink("nowhere", filepath.Join(s, "planner", ".npmrc")) }, "PLANNER_NPMRC_REFUSED"},
+		"shrinkwrap file": {func(s string) {
+			_ = os.WriteFile(filepath.Join(s, "planner", "npm-shrinkwrap.json"), []byte("{}"), 0600)
+		}, "PLANNER_SHRINKWRAP_REFUSED"},
+		"shrinkwrap empty":         {func(s string) { _ = os.WriteFile(filepath.Join(s, "planner", "npm-shrinkwrap.json"), nil, 0600) }, "PLANNER_SHRINKWRAP_REFUSED"},
+		"shrinkwrap dir":           {func(s string) { _ = os.Mkdir(filepath.Join(s, "planner", "npm-shrinkwrap.json"), 0700) }, "PLANNER_SHRINKWRAP_REFUSED"},
+		"shrinkwrap dangling link": {func(s string) { _ = os.Symlink("nowhere", filepath.Join(s, "planner", "npm-shrinkwrap.json")) }, "PLANNER_SHRINKWRAP_REFUSED"},
 	} {
 		e, sub := setup(tc.mutate)
 		if sub.State != "FAIL" || sub.Reason != tc.reason || sub.Outcome != nil || len(e.specs) != 0 {

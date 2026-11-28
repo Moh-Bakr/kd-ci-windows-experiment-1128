@@ -219,7 +219,7 @@ type Ledger struct {
 type Args struct {
 	ID                                     Identity
 	Root, Receipt, Go, Node, Git, Deadline string
-	// TrustedBase is the root-supplied runner temp directory (RUNNER_TEMP). The no-link
+	// TrustedBase is the provider-supplied runner temp directory (RUNNER_TEMP). The no-link
 	// ancestor walk stops here (inclusive); provider-owned ancestors above it are not checked.
 	TrustedBase                  string
 	GitSHA256, GitVersion        string
@@ -271,7 +271,7 @@ var reservedDeviceNames = map[string]bool{"con": true, "prn": true, "aux": true,
 
 func main() {
 	if e := entry(); e != nil {
-		// One fixed, path-free reason line (only [A-Z0-9_:]) precedes the generic token.
+		// One fixed, path-free reason line (only [A-Z0-9_=:]) precedes the generic token.
 		if c := reasonLine(e); c != "" {
 			fmt.Fprintln(os.Stderr, c)
 		}
@@ -288,7 +288,7 @@ func entry() error {
 	return r.execute()
 }
 
-// trustedRun stamps the root-supplied trusted base on every owned process, which only
+// trustedRun stamps the provider-supplied trusted base on every owned process, which only
 // narrows the no-link ancestor walk of its Root and ResultDir.
 func trustedRun(base string, run func(context.Context, process.Spec) (process.Result, error)) func(context.Context, process.Spec) (process.Result, error) {
 	return func(ctx context.Context, s process.Spec) (process.Result, error) {
@@ -321,7 +321,7 @@ func refuse(code string, err error) error {
 	return f
 }
 
-// reasonLine renders DRIVER_SETUP_REFUSAL:<CODE>[:E<errno>], or "" for an untagged error.
+// reasonLine renders DRIVER_SETUP_REFUSAL:<CODE>[:E<errno>][:<KEY>], or "" for an untagged error.
 func reasonLine(err error) string {
 	var f *refusal
 	if !errors.As(err, &f) || !refusalCodeRE.MatchString(f.Code) {
@@ -448,6 +448,33 @@ func isDriveCwdEntry(key, val string) bool {
 
 func isASCIILetter(b byte) bool { return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' }
 
+// asciiEqualFold reports whether s equals the ASCII upper-case token upper using
+// ASCII-only case folding (exact byte length; no whitespace, control bytes, or Unicode folds).
+func asciiEqualFold(s, upper string) bool {
+	if len(s) != len(upper) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c != upper[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// isOSArchEnvEntry matches only OS-injected PROCESSOR_ARCHITECTURE or PROCESSOR_ARCHITEW6432
+// whose value is an exact known ASCII Windows architecture token. Never forwarded to children.
+func isOSArchEnvEntry(key, val string) bool {
+	if !asciiEqualFold(key, "PROCESSOR_ARCHITECTURE") && !asciiEqualFold(key, "PROCESSOR_ARCHITEW6432") {
+		return false
+	}
+	return asciiEqualFold(val, "AMD64") || asciiEqualFold(val, "ARM64") || asciiEqualFold(val, "X86") || asciiEqualFold(val, "IA64")
+}
+
 // sanitizeEnvKey keeps only [A-Z0-9_=:] of the upper-cased name, at most 64 characters.
 func sanitizeEnvKey(k string) string {
 	var b strings.Builder
@@ -469,7 +496,7 @@ func validateParentEnv(env []string) error {
 	allowed := map[string]bool{"PATH": true, "SYSTEMROOT": true, "WINDIR": true, "TEMP": true, "TMP": true}
 	for _, p := range env {
 		k, v := envEntryKey(p)
-		if isDriveCwdEntry(k, v) || allowed[strings.ToUpper(k)] {
+		if isDriveCwdEntry(k, v) || isOSArchEnvEntry(k, v) || allowed[strings.ToUpper(k)] {
 			continue
 		}
 		return &parentEnvError{Key: sanitizeEnvKey(k)}
@@ -505,7 +532,7 @@ func (r *Runner) execute() error {
 	return e
 }
 
-// refusalRecordName is the minimal bootstrap-side record: one line, [A-Z0-9_:] only.
+// refusalRecordName is the minimal bootstrap-side record: one line, [A-Z0-9_=:] only.
 const refusalRecordName = "driver-refusal.txt"
 
 func (r *Runner) recordRefusal(line string) {
@@ -539,7 +566,7 @@ func (r *Runner) executeInner() error {
 		return refuse("RESULT_ROOT_ACL", errors.New("result root ACL"))
 	}
 	// The ancestor walk covers the result root and every component up to and including the
-	// root-supplied trusted base (RUNNER_TEMP); provider-owned ancestors above it are not walked.
+	// provider-supplied trusted base (RUNNER_TEMP); provider-owned ancestors above it are not walked.
 	if _, e := process.SafePathFrom(r.A.TrustedBase, r.result, "."); e != nil {
 		return refuse("UNSAFE_RESULT_PATH", errors.New("unsafe result path"))
 	}
@@ -876,6 +903,7 @@ const (
 	reasonDepsLockfile   = "PLANNER_LOCKFILE_MISSING"
 	reasonDepsChanged    = "PLANNER_LOCKFILE_CHANGED"
 	reasonDepsNPMRC      = "PLANNER_NPMRC_REFUSED"
+	reasonDepsShrinkwrap = "PLANNER_SHRINKWRAP_REFUSED"
 	reasonDepsSetup      = "PLANNER_DEPS_SETUP"
 	reasonDepsRefused    = "PLANNER_DEPS_REFUSED"
 	reasonDepsTimeout    = "PLANNER_DEPS_TIMEOUT"
@@ -941,7 +969,7 @@ func (r *Runner) plannerDeps(limit time.Duration) Subrecord {
 		}
 	}
 	// Re-bind both files to the verified inventory immediately before npm ci (the tree was
-	// verified earlier, other stages ran since), and refuse any project .npmrc.
+	// verified earlier, other stages ran since), and refuse any project .npmrc or npm-shrinkwrap.json.
 	for _, f := range []string{"package.json", "package-lock.json"} {
 		want, listed := r.inv.Files["planner/"+f]
 		h, _, e := hashFile(filepath.Join(r.source, "planner", f), r.inv.Limits.MaxFileBytes)
@@ -951,6 +979,9 @@ func (r *Runner) plannerDeps(limit time.Duration) Subrecord {
 	}
 	if _, e := os.Lstat(filepath.Join(r.source, "planner", ".npmrc")); !errors.Is(e, fs.ErrNotExist) {
 		return fail(reasonDepsNPMRC, nil)
+	}
+	if _, e := os.Lstat(filepath.Join(r.source, "planner", "npm-shrinkwrap.json")); !errors.Is(e, fs.ErrNotExist) {
+		return fail(reasonDepsShrinkwrap, nil)
 	}
 	budget := plannerDepsBudget
 	if budget > limit {
