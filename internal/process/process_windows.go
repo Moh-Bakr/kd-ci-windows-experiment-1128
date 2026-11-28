@@ -142,7 +142,7 @@ func privateFile(p string) (*os.File, error) {
 // UserOnly requires a protected DACL containing only the current user's ACE.
 func UserOnly(path string, isDir bool) bool {
 	st, e := os.Lstat(path)
-	if e != nil || st.Mode()&os.ModeSymlink != 0 || st.IsDir() != isDir || (!isDir && !st.Mode().IsRegular()) {
+	if e != nil || IsLinkMode(st.Mode()) || st.IsDir() != isDir || (!isDir && !st.Mode().IsRegular()) {
 		return false
 	}
 	token, e := windows.OpenCurrentProcessToken()

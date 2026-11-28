@@ -14,8 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -46,6 +48,9 @@ type acqEnv struct {
 	status   string
 	version  string
 
+	plannerStdout *string
+	noInstall     bool // the fake npm ci exits 0 but installs nothing
+
 	manifestBytes, invBytes, driverBytes []byte
 }
 
@@ -58,12 +63,13 @@ func newAcq(t *testing.T) *acqEnv {
 		"go.mod": "module example\n", "go.sum": "", driverSourcePath: "package main\n", driverTestPath: "package main\n",
 		".github/workflows/windows-experiment.yml": "name: x\n", "internal/process/p.go": "package process\n", "README.md": "readme\n",
 		".experiment-tools/windows-amd64/driver.exe": "amd64-driver", ".experiment-tools/windows-arm64/driver.exe": "arm64-driver",
+		"planner/package.json": "{}\n", "planner/package-lock.json": "{}\n",
 	}
 	// Inventory (excludes the five fixed paths), manifest, canonical map and their bound copies.
 	inv := Inventory{Schema: 1, Repository: experimentRepo, KitBase: kitBase, FixtureTree: strings.Repeat("b", 40),
 		Limits:   Limits{MaxFiles: 100, MaxPathBytes: 120, MaxFileBytes: 1 << 20, MaxTotalBytes: 8 << 20},
 		Excluded: append([]string(nil), fixedExcluded...), Files: map[string]string{}}
-	for _, p := range []string{"go.mod", "go.sum", driverSourcePath, driverTestPath, ".github/workflows/windows-experiment.yml", "internal/process/p.go", "README.md"} {
+	for _, p := range []string{"go.mod", "go.sum", driverSourcePath, driverTestPath, ".github/workflows/windows-experiment.yml", "internal/process/p.go", "README.md", "planner/package.json", "planner/package-lock.json"} {
 		inv.Files[p] = sum([]byte(e.files[p]))
 	}
 	inv.ExecutablePaths = []string{".github/workflows/windows-experiment.yml", driverSourcePath, driverTestPath, goModPath, goSumPath, "internal/process/p.go"}
@@ -87,7 +93,7 @@ func newAcq(t *testing.T) *acqEnv {
 	e.invBytes, e.manifestBytes, e.driverBytes = invBytes, manBytes, []byte("amd64-driver")
 
 	a := Args{ID: Identity{Repo: experimentRepo, SHA: fixtureSHA, Ref: "refs/heads/experiment/ci-windows-a", RunID: "17", Attempt: "1", Arch: "amd64", FixtureTree: inv.FixtureTree, DiagnosticSHA256: strings.Repeat("c", 64), ScaffoldSHA256: sum(canon)},
-		Root: e.root, Receipt: filepath.Join(e.root, "bootstrap.json"), Go: "/fake/go", Node: "/fake/node", Git: "/fake/git", GitSHA256: strings.Repeat("d", 64), GitVersion: e.version,
+		Root: e.root, TrustedBase: filepath.Dir(e.root), Receipt: filepath.Join(e.root, "bootstrap.json"), Go: "/fake/go", Node: "/fake/node", Git: "/fake/git", GitSHA256: strings.Repeat("d", 64), GitVersion: e.version,
 		ManifestSHA256: sum(manBytes), BinarySHA256: sum(e.driverBytes), InventorySHA256: sum(invBytes), Deadline: time.Now().Add(10 * time.Minute).Format(time.RFC3339)}
 	e.r = &Runner{A: a, Now: time.Now, Native: func(*Runner) NativeCheck { return NativeCheck{Allowed: true, Reason: "INERT_NO_QUERY"} }, result: e.root, source: e.root, Run: e.run}
 	parsed, err := parseInventory(invBytes, a)
@@ -97,6 +103,15 @@ func newAcq(t *testing.T) *acqEnv {
 	e.r.inv = parsed
 	e.r.manifest = man
 	return e
+}
+func tapSummary(tests, pass, fail, cancelled, skipped, todo int) string {
+	return fmt.Sprintf("TAP version 13\n1..%d\n# tests %d\n# suites 0\n# pass %d\n# fail %d\n# cancelled %d\n# skipped %d\n# todo %d\n# duration_ms 12.5\n", tests, tests, pass, fail, cancelled, skipped, todo)
+}
+func (e *acqEnv) plannerOut(def string) string {
+	if e.plannerStdout != nil {
+		return *e.plannerStdout
+	}
+	return def
 }
 func gitSub(argv []string) string {
 	i := 1
@@ -146,6 +161,8 @@ func (e *acqEnv) run(_ context.Context, s process.Spec) (process.Result, error) 
 			name = "go_build"
 		case s.Argv[1] == "--test":
 			name = "planner"
+		case strings.HasSuffix(filepath.ToSlash(s.Argv[1]), "/node_modules/npm/bin/npm-cli.js"):
+			name = "planner_deps"
 		}
 	}
 	e.calls = append(e.calls, name)
@@ -162,6 +179,14 @@ func (e *acqEnv) run(_ context.Context, s process.Spec) (process.Result, error) 
 	switch name {
 	case "trusted_tool_diagnostic":
 		content = successfulDiagnostic()
+	case "planner_deps":
+		if !e.noInstall {
+			dk := filepath.Join(s.Root, "planner", "node_modules", "@nx", "devkit")
+			_ = os.MkdirAll(dk, 0700)
+			_ = os.WriteFile(filepath.Join(dk, "package.json"), []byte("{}"), 0600)
+		}
+	case "planner":
+		content = e.plannerOut(tapSummary(1, 1, 0, 0, 0, 0))
 	case "source_identity":
 		switch sub {
 		case "--version":
@@ -380,18 +405,23 @@ func TestClockReservesFinalizationAndLedgerFailures(t *testing.T) {
 func TestArgsValidation(t *testing.T) {
 	e := newAcq(t)
 	base := e.r.A
-	base.Root, base.Receipt, base.Go, base.Node, base.Git = "/tmp/a", "/tmp/r", "/tmp/go", "/tmp/node", "/tmp/git"
+	base.Root, base.TrustedBase, base.Receipt, base.Go, base.Node, base.Git = "/tmp/b/kd-windows-experiment/17-1-amd64", "/tmp/b", "/tmp/r", "/tmp/go", "/tmp/node", "/tmp/git"
 	if err := validateArgs(base); err != nil {
 		t.Fatal(err)
 	}
 	mut := map[string]func(*Args){
-		"traversal":   func(a *Args) { a.Root = "/tmp/../x" },
-		"repo":        func(a *Args) { a.ID.Repo = "Moh-Bakr/other" },
-		"git hash":    func(a *Args) { a.GitSHA256 = "" },
-		"manifest":    func(a *Args) { a.ManifestSHA256 = "xyz" },
-		"binary":      func(a *Args) { a.BinarySHA256 = strings.ToUpper(a.BinarySHA256) },
-		"inventory":   func(a *Args) { a.InventorySHA256 = a.InventorySHA256[:63] },
-		"git version": func(a *Args) { a.GitVersion = "git version 2.51.0; rm" },
+		"traversal":           func(a *Args) { a.Root = "/tmp/../x" },
+		"no base":             func(a *Args) { a.TrustedBase = "" },
+		"base volume":         func(a *Args) { a.TrustedBase = "/" },
+		"base unclean":        func(a *Args) { a.TrustedBase = "/tmp/b/../b" },
+		"root not under base": func(a *Args) { a.TrustedBase = "/tmp/other" },
+		"root too deep":       func(a *Args) { a.Root = "/tmp/b/kd-windows-experiment/x/17-1-amd64" },
+		"repo":                func(a *Args) { a.ID.Repo = "Moh-Bakr/other" },
+		"git hash":            func(a *Args) { a.GitSHA256 = "" },
+		"manifest":            func(a *Args) { a.ManifestSHA256 = "xyz" },
+		"binary":              func(a *Args) { a.BinarySHA256 = strings.ToUpper(a.BinarySHA256) },
+		"inventory":           func(a *Args) { a.InventorySHA256 = a.InventorySHA256[:63] },
+		"git version":         func(a *Args) { a.GitVersion = "git version 2.51.0; rm" },
 	}
 	for name, m := range mut {
 		a := base
@@ -490,7 +520,7 @@ func TestOrdinaryVetAndBuildFailureContinueWhenOwned(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			r, e := fixtureRunner(t, target, "", true)
 			r.stages()
-			want := []string{"source_identity", "trusted_tool_diagnostic", "go_test", "go_vet", "go_build", "planner"}
+			want := []string{"source_identity", "trusted_tool_diagnostic", "go_test", "go_vet", "go_build", "planner_deps", "planner"}
 			if got := collapse(e.calls); !reflect.DeepEqual(got, want) {
 				t.Fatalf("ordinary failure continuation=%v, want %v", got, want)
 			}
@@ -932,7 +962,7 @@ func TestCanonicalMapVector(t *testing.T) {
 func validReceipt(e *acqEnv) Receipt {
 	zero := 0
 	a := e.r.A
-	return Receipt{Schema: 2, Contract: contractID, AcquisitionMode: acquisitionMode, Identity: a.ID, Tools: map[string]string{"go": a.Go, "node": a.Node, "git": a.Git}, ResultRoot: a.Root, Deadline: a.Deadline,
+	return Receipt{Schema: 2, Contract: contractID, AcquisitionMode: acquisitionMode, Identity: a.ID, Tools: map[string]string{"go": a.Go, "node": a.Node, "git": a.Git}, ResultRoot: a.Root, TrustedBase: a.TrustedBase, Deadline: a.Deadline,
 		Bootstrap: BootstrapEvidence{Origin: bootstrapOrigin + a.ID.SHA + "/",
 			Manifest: FileEvidence{Path: "bootstrap/bootstrap-binaries.json", SHA256: a.ManifestSHA256, Size: int64(len(e.manifestBytes))}, Driver: FileEvidence{Path: "bootstrap/driver.exe", SHA256: a.BinarySHA256, Size: int64(len(e.driverBytes))}, Inventory: FileEvidence{Path: "bootstrap/source-inventory.json", SHA256: a.InventorySHA256, Size: int64(len(e.invBytes))}},
 		Credentials:      CredentialPolicy{CustomSecrets: &zero, SSHKey: "NOT_CREATED", DeployKey: "NOT_CREATED", EnvironmentSecret: "NOT_CREATED", StatusWrite: "NOT_CREATED", ChildTokenForwarding: "EXCLUDED"},
@@ -1271,4 +1301,628 @@ func lsTreeFor(entries map[string]treeEntry) []byte {
 		fmt.Fprintf(&b, "100644 blob %s %7d\t%s\x00", strings.Repeat("e", 40), entries[k].size, k)
 	}
 	return b.Bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Revision 6 regressions.
+// ---------------------------------------------------------------------------
+
+const regOut = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment\r\n    PROCESSOR_ARCHITECTURE    REG_SZ    %s\r\n\r\n"
+
+// The real native argv must pass the real process-owner argv validator (no stub): this is
+// the class of mismatch that failed native_host on the first Windows run.
+func TestNativeArgvPassesRealArgvValidator(t *testing.T) {
+	sysRoot := t.TempDir()
+	argv, ok := nativeArgv(sysRoot)
+	if !ok {
+		t.Fatal("native argv unavailable")
+	}
+	want := []string{filepath.Join(sysRoot, "System32", "reg.exe"), "query", `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`, "/v", "PROCESSOR_ARCHITECTURE"}
+	if !reflect.DeepEqual(argv, want) {
+		t.Fatalf("native argv %v", argv)
+	}
+	if e := process.ValidateArgv(argv); e != nil {
+		t.Fatalf("real validator refuses the real native argv: %v", e)
+	}
+	for _, bad := range []string{"", "relative", sysRoot + string(os.PathSeparator) + ".."} {
+		if _, ok := nativeArgv(bad); ok {
+			t.Fatalf("system root %q accepted", bad)
+		}
+	}
+	// The retired PowerShell -Command form is refused by the same validator.
+	ps := []string{filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", "[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()"}
+	if process.ValidateArgv(ps) == nil {
+		t.Fatal("powershell -Command accepted")
+	}
+}
+
+// nativeQueryHost sends its argv through the real validator before the inert launch.
+func TestNativeQueryHostLaunchesValidatedArgvAndClassifiesOutput(t *testing.T) {
+	cases := []struct {
+		name, out, arch string
+		allowed         bool
+		reason          string
+	}{
+		{"amd64 on amd64", fmt.Sprintf(regOut, "AMD64"), "amd64", true, ""},
+		{"arm64 on arm64", fmt.Sprintf(regOut, "ARM64"), "arm64", true, ""},
+		{"x86 unknown", fmt.Sprintf(regOut, "x86"), "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"lowercase unknown", fmt.Sprintf(regOut, "amd64"), "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"empty", "", "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"wrong value type", strings.Replace(fmt.Sprintf(regOut, "AMD64"), "REG_SZ", "REG_DWORD", 1), "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"extra field", fmt.Sprintf(regOut, "AMD64 X"), "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"extra line", fmt.Sprintf(regOut, "AMD64") + "junk\r\n", "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"wrong key header", strings.Replace(fmt.Sprintf(regOut, "AMD64"), "Session Manager", "Other", 1), "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"two values", fmt.Sprintf(regOut, "AMD64") + "    PROCESSOR_ARCHITECTURE    REG_SZ    ARM64\r\n", "amd64", false, "NATIVE_ARCH_UNKNOWN"},
+		{"arch mismatch", fmt.Sprintf(regOut, "ARM64"), "amd64", false, "ARCH"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAcq(t)
+			e.r.A.ID.Arch = tc.arch
+			e.r.A.Deadline = time.Now().Add(10 * time.Minute).Format(time.RFC3339)
+			var seen []string
+			e.r.Run = func(_ context.Context, s process.Spec) (process.Result, error) {
+				seen = s.Argv
+				if err := process.ValidateArgv(s.Argv); err != nil {
+					return process.Result{ExitCode: -1, CleanupComplete: true}, err
+				}
+				_ = os.MkdirAll(s.ResultDir, 0700)
+				out := filepath.Join(s.ResultDir, "stdout")
+				_ = os.WriteFile(out, []byte(tc.out), 0600)
+				return process.Result{ExitObserved: true, CaptureComplete: true, CleanupComplete: true, StdoutPath: out}, nil
+			}
+			got := e.r.nativeQueryHost(t.TempDir())
+			if len(seen) == 0 || !got.Commanded {
+				t.Fatalf("query was not launched through the validator: %+v", got)
+			}
+			if got.Err != nil {
+				t.Fatalf("real validator refused the real argv: %v", got.Err)
+			}
+			if tc.reason == "ARCH" {
+				// the host arch is the Go test host here; only the policy outcome matters
+				if got.Allowed {
+					t.Fatalf("arch mismatch allowed: %+v", got)
+				}
+				return
+			}
+			if tc.allowed {
+				// Allowed also requires the emulation check against runtime.GOARCH (the test host).
+				if got.Reason == "NATIVE_ARCH_UNKNOWN" || got.Reason == "NATIVE_QUERY_FAILED" {
+					t.Fatalf("parse refused valid output: %+v", got)
+				}
+				return
+			}
+			if got.Allowed || got.Reason != tc.reason {
+				t.Fatalf("got %+v want reason %s", got, tc.reason)
+			}
+		})
+	}
+	// A missing SYSTEMROOT never launches anything.
+	e := newAcq(t)
+	e.r.Run = func(context.Context, process.Spec) (process.Result, error) {
+		t.Fatal("launched")
+		return process.Result{}, nil
+	}
+	if got := e.r.nativeQueryHost(""); got.Commanded || got.Reason != "SYSTEMROOT_PATH_UNAVAILABLE" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestParseNativeArchOutcomes(t *testing.T) {
+	for in, want := range map[string]string{
+		fmt.Sprintf(regOut, "AMD64"):                                   "amd64",
+		fmt.Sprintf(regOut, "ARM64"):                                   "arm64",
+		strings.ReplaceAll(fmt.Sprintf(regOut, "ARM64"), "\r\n", "\n"): "arm64",
+		fmt.Sprintf(regOut, "X86"):                                     "",
+		fmt.Sprintf(regOut, "IA64"):                                    "",
+		"":                                                             "",
+		"ERROR: The system was unable to find the specified registry key or value.\r\n": "",
+	} {
+		if got := parseNativeArch([]byte(in)); got != want {
+			t.Fatalf("parse %q = %q want %q", in, got, want)
+		}
+	}
+}
+
+func TestRefusalLinesAreFixedAndPathFree(t *testing.T) {
+	if got := reasonLine(refuse("RECEIPT_ACL", errors.New(`C:\secret\path`))); got != "DRIVER_SETUP_REFUSAL:RECEIPT_ACL" {
+		t.Fatal(got)
+	}
+	if got := reasonLine(refuse("PUBLISH_RENAME", &os.LinkError{Op: "rename", Old: `C:\x`, New: `C:\y`, Err: syscall.Errno(5)})); got != "DRIVER_SETUP_REFUSAL:PUBLISH_RENAME:E5" {
+		t.Fatal(got)
+	}
+	if reasonLine(errors.New("stage failure")) != "" || reasonLine(refuse("bad code!", errors.New("x"))) != "" || refuse("X", nil) != nil {
+		t.Fatal("untagged or malformed codes must print nothing")
+	}
+}
+
+// shapeRoot moves the fixture to the production root shape <base>/kd-windows-experiment/<run>.
+func shapeRoot(t *testing.T, e *acqEnv) {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "kd-windows-experiment", "17-1-amd64")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(filepath.Dir(root), 0700)
+	e.root = root
+	e.r.A.Root, e.r.A.TrustedBase, e.r.A.Receipt = root, base, filepath.Join(root, "bootstrap.json")
+	e.r.result, e.r.source = root, root
+}
+func writeReceipt(t *testing.T, e *acqEnv, mut func(map[string]any)) {
+	t.Helper()
+	b, _ := json.Marshal(validReceipt(e))
+	var m map[string]any
+	_ = json.Unmarshal(b, &m)
+	if mut != nil {
+		mut(m)
+	}
+	b, _ = json.Marshal(m)
+	if err := os.WriteFile(e.r.A.Receipt, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every driver setup refusal prints one fixed, path-free reason line and keeps the same
+// line in the minimal bootstrap-side record (written even though no ledger can be).
+func TestEverySetupRefusalCarriesAFixedReasonAndRecord(t *testing.T) {
+	line := regexp.MustCompile(`^DRIVER_SETUP_REFUSAL:[A-Z0-9_]+(:E[0-9]+)?$`)
+	clearEnv := func(t *testing.T) {
+		saved := os.Environ()
+		os.Clearenv()
+		t.Cleanup(func() {
+			os.Clearenv()
+			for _, kv := range saved {
+				k, v, _ := strings.Cut(kv, "=")
+				_ = os.Setenv(k, v)
+			}
+		})
+	}
+	tool := func(t *testing.T, e *acqEnv, name, body string) string {
+		p := filepath.Join(e.root, name)
+		if err := os.WriteFile(p, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cases := []struct {
+		code  string
+		setup func(t *testing.T, e *acqEnv)
+	}{
+		{"RECEIPT_PATH", func(t *testing.T, e *acqEnv) { e.r.A.Receipt = filepath.Join(e.root, "other.json") }},
+		{"RECEIPT_ACL", func(t *testing.T, e *acqEnv) {}},
+		{"RECEIPT_CONTRACT", func(t *testing.T, e *acqEnv) { writeReceipt(t, e, func(m map[string]any) { m["contract"] = "x" }) }},
+		{"RECEIPT_CONTRACT", func(t *testing.T, e *acqEnv) {
+			writeReceipt(t, e, func(m map[string]any) { m["trusted_base"] = "/elsewhere" })
+		}},
+		{"FINALIZATION_RESERVE", func(t *testing.T, e *acqEnv) {
+			writeReceipt(t, e, nil)
+			e.r.Now = func() time.Time { return time.Now().Add(time.Hour) }
+		}},
+		{"RESULT_ROOT_ACL", func(t *testing.T, e *acqEnv) {
+			writeReceipt(t, e, nil)
+			_ = os.Chmod(e.root, 0755)
+		}},
+		{"UNSAFE_RESULT_PATH", func(t *testing.T, e *acqEnv) {
+			e.r.A.TrustedBase = t.TempDir() // not an ancestor of the root
+			writeReceipt(t, e, nil)
+		}},
+		{"STALE_LEDGER", func(t *testing.T, e *acqEnv) {
+			writeReceipt(t, e, nil)
+			_ = os.WriteFile(filepath.Join(e.root, "ledger.json"), []byte("{}"), 0600)
+		}},
+		{"PARENT_ENV", func(t *testing.T, e *acqEnv) { writeReceipt(t, e, nil); t.Setenv("KD_UNEXPECTED_VARIABLE", "1") }},
+		{"TOOL_PATH", func(t *testing.T, e *acqEnv) { writeReceipt(t, e, nil); clearEnv(t) }},
+		{"GIT_BINDING", func(t *testing.T, e *acqEnv) {
+			e.r.A.Go, e.r.A.Node, e.r.A.Git = tool(t, e, "go", "g"), tool(t, e, "node", "n"), tool(t, e, "git", "x")
+			writeReceipt(t, e, nil)
+			clearEnv(t)
+		}},
+		{"BOOTSTRAP_FILES", func(t *testing.T, e *acqEnv) {
+			e.r.A.Go, e.r.A.Node, e.r.A.Git = tool(t, e, "go", "g"), tool(t, e, "node", "n"), tool(t, e, "git", "x")
+			e.r.A.GitSHA256 = sum([]byte("x"))
+			writeReceipt(t, e, nil)
+			clearEnv(t)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			e := newAcq(t)
+			shapeRoot(t, e)
+			tc.setup(t, e)
+			err := e.r.execute()
+			want := "DRIVER_SETUP_REFUSAL:" + tc.code
+			if got := reasonLine(err); got != want || !line.MatchString(got) {
+				t.Fatalf("reason line %q want %q (err=%v)", got, want, err)
+			}
+			rec, rerr := os.ReadFile(filepath.Join(e.root, refusalRecordName))
+			if rerr != nil || string(rec) != want+"\n" {
+				t.Fatalf("bootstrap-side record %q (%v)", rec, rerr)
+			}
+			if _, lerr := os.Lstat(filepath.Join(e.root, "ledger.json")); tc.code != "STALE_LEDGER" && !os.IsNotExist(lerr) {
+				t.Fatal("a ledger was written for a setup refusal")
+			}
+		})
+	}
+	t.Run("no record into a linked root", func(t *testing.T) {
+		e := newAcq(t)
+		real := t.TempDir()
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(real, link); err != nil {
+			t.Skip("symlink unavailable")
+		}
+		e.r.A.Root = link
+		e.r.recordRefusal("DRIVER_SETUP_REFUSAL:X")
+		if _, err := os.Lstat(filepath.Join(real, refusalRecordName)); !os.IsNotExist(err) {
+			t.Fatal("record written through a link")
+		}
+	})
+}
+
+func TestTrustedRunStampsBaseOnEverySpec(t *testing.T) {
+	var got process.Spec
+	run := trustedRun("/base", func(_ context.Context, s process.Spec) (process.Result, error) { got = s; return process.Result{}, nil })
+	_, _ = run(context.Background(), process.Spec{Root: "/base/kd/r", TrustedBase: "/forged"})
+	if got.TrustedBase != "/base" {
+		t.Fatalf("trusted base %q", got.TrustedBase)
+	}
+}
+
+func TestPublishRenameIsRetriedThenReportedFallbackNeverSilent(t *testing.T) {
+	ledger := func(d string) string { return filepath.Join(d, "ledger.json") }
+	mk := func(d string) *Runner {
+		return &Runner{result: d, L: Ledger{Schema: 1, TestVerdict: "INCOMPLETE"}, Pause: func(time.Duration) {}}
+	}
+	want := func(r *Runner) []byte { b, _ := json.MarshalIndent(r.L, "", "  "); return b }
+	t.Run("transient sharing violation succeeds on retry", func(t *testing.T) {
+		d := t.TempDir()
+		r, calls, pauses := mk(d), 0, 0
+		r.Pause = func(time.Duration) { pauses++ }
+		r.Rename = func(a, b string) error {
+			calls++
+			if calls < 3 {
+				return &os.LinkError{Op: "rename", Old: a, New: b, Err: syscall.Errno(32)}
+			}
+			return os.Rename(a, b)
+		}
+		if err := r.publish(); err != nil || calls != 3 || pauses != 2 || len(r.Notes) != 0 {
+			t.Fatalf("err=%v calls=%d pauses=%d notes=%v", err, calls, pauses, r.Notes)
+		}
+		got, _ := os.ReadFile(ledger(d))
+		if !bytes.Equal(got, want(r)) {
+			t.Fatal("ledger bytes")
+		}
+		if _, err := os.Lstat(ledger(d) + ".tmp"); !os.IsNotExist(err) {
+			t.Fatal("temp left behind")
+		}
+	})
+	t.Run("rename always fails, fallback reported with its code", func(t *testing.T) {
+		d := t.TempDir()
+		r := mk(d)
+		r.Rename = func(a, b string) error {
+			return &os.LinkError{Op: "rename", Old: a, New: b, Err: syscall.Errno(32)}
+		}
+		if err := r.publish(); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(r.Notes, []string{"DRIVER_SETUP_NOTE:PUBLISH_RENAME_FALLBACK:E32"}) {
+			t.Fatalf("fallback not reported: %v", r.Notes)
+		}
+		got, _ := os.ReadFile(ledger(d))
+		if !bytes.Equal(got, want(r)) {
+			t.Fatal("fallback ledger bytes")
+		}
+		if _, err := os.Lstat(ledger(d) + ".tmp"); !os.IsNotExist(err) {
+			t.Fatal("temp left behind")
+		}
+	})
+	t.Run("rename and fallback fail, refusal with errno, no overwrite", func(t *testing.T) {
+		d := t.TempDir()
+		r := mk(d)
+		r.Rename = func(a, b string) error {
+			_ = os.WriteFile(ledger(d), []byte("foreign"), 0600) // appears between the attempts
+			return &os.LinkError{Op: "rename", Old: a, New: b, Err: syscall.Errno(5)}
+		}
+		err := r.publish()
+		if got := reasonLine(err); got != "DRIVER_SETUP_REFUSAL:PUBLISH_RENAME:E5" {
+			t.Fatalf("%q %v", got, err)
+		}
+		if b, _ := os.ReadFile(ledger(d)); string(b) != "foreign" {
+			t.Fatal("foreign ledger overwritten")
+		}
+	})
+	t.Run("existing ledger and temp are refused with codes", func(t *testing.T) {
+		d := t.TempDir()
+		r := mk(d)
+		_ = os.WriteFile(ledger(d)+".tmp", []byte("old"), 0600)
+		if got := reasonLine(r.publish()); !strings.HasPrefix(got, "DRIVER_SETUP_REFUSAL:PUBLISH_CREATE") {
+			t.Fatal(got)
+		}
+		_ = os.Remove(ledger(d) + ".tmp")
+		_ = os.WriteFile(ledger(d), []byte("old"), 0600)
+		if got := reasonLine(r.publish()); got != "DRIVER_SETUP_REFUSAL:PUBLISH_EXISTS" {
+			t.Fatal(got)
+		}
+	})
+}
+
+func TestGitBasePinsSchannelWithVerificationOn(t *testing.T) {
+	e := newAcq(t)
+	argv := e.r.gitBase()
+	pairs := map[string]bool{}
+	for i := 1; i+1 < len(argv); i += 2 {
+		if argv[i] != "-c" {
+			t.Fatalf("not a -c pair at %d: %v", i, argv[i])
+		}
+		pairs[argv[i+1]] = true
+	}
+	for _, want := range []string{"http.sslBackend=schannel", "http.sslVerify=true"} {
+		if !pairs[want] {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	for p := range pairs {
+		if strings.HasPrefix(p, "http.sslVerify=") && p != "http.sslVerify=true" || strings.HasPrefix(p, "http.sslCAInfo") || strings.HasPrefix(p, "http.sslCAPath") {
+			t.Fatalf("TLS verification weakened: %s", p)
+		}
+	}
+	e.r.stages()
+	for _, s := range e.specs {
+		if len(s.Argv) > 0 && s.Argv[0] == e.r.A.Git {
+			ok := false
+			for i := 1; i+1 < len(s.Argv); i++ {
+				ok = ok || (s.Argv[i] == "-c" && s.Argv[i+1] == "http.sslBackend=schannel")
+			}
+			if !ok {
+				t.Fatalf("git command without schannel: %v", s.Argv)
+			}
+		}
+	}
+}
+
+func TestPlannerNeverPassesOnSkippedOrUnparseableResult(t *testing.T) {
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name, out, state, reason string
+	}{
+		{"all passed", tapSummary(1, 1, 0, 0, 0, 0), "PASS", ""},
+		{"skipped only (exit 0)", tapSummary(1, 0, 0, 0, 1, 0), "FAIL", "PLANNER_TEST_SKIPPED"},
+		{"one passed one skipped", tapSummary(2, 1, 0, 0, 1, 0), "FAIL", "PLANNER_TEST_SKIPPED"},
+		{"failed", tapSummary(1, 0, 1, 0, 0, 0), "FAIL", "PLANNER_TEST_NOT_PASSED"},
+		{"cancelled", tapSummary(1, 0, 0, 1, 0, 0), "FAIL", "PLANNER_TEST_NOT_PASSED"},
+		{"todo", tapSummary(1, 0, 0, 0, 0, 1), "FAIL", "PLANNER_TEST_NOT_PASSED"},
+		{"no tests ran", tapSummary(0, 0, 0, 0, 0, 0), "FAIL", "PLANNER_TEST_NOT_PASSED"},
+		{"empty output", "", "FAIL", "PLANNER_RESULT_UNPARSEABLE"},
+		{"missing skipped line", "# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# todo 0\n", "FAIL", "PLANNER_RESULT_UNPARSEABLE"},
+		{"non numeric", "# tests x\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n", "FAIL", "PLANNER_RESULT_UNPARSEABLE"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAcq(t)
+			e.plannerStdout = str(tc.out)
+			e.r.stages()
+			st := e.stage("planner")
+			if st.State != tc.state || st.Reason != tc.reason || st.Outcome == nil {
+				t.Fatalf("planner %+v", st)
+			}
+			e.r.setVerdict()
+			if tc.state == "FAIL" && (e.r.L.TestVerdict != "FAIL" || e.r.L.Overall != "FAIL") {
+				t.Fatalf("a skipped or failed planner must fail the run: %+v", e.r.L)
+			}
+		})
+	}
+	// The planner argv selects the machine-readable reporter, and a failing exit is still FAIL.
+	e := newAcq(t)
+	e.r.stages()
+	var argv []string
+	for _, s := range e.specs {
+		if len(s.Argv) > 1 && s.Argv[1] == "--test" {
+			argv = s.Argv
+		}
+	}
+	if !reflect.DeepEqual(argv, []string{"/fake/node", "--test", "--test-reporter=tap", "planner/adapter.test.cjs"}) {
+		t.Fatalf("planner argv %v", argv)
+	}
+	f := newAcq(t)
+	f.hook = func(name, sub string, res *process.Result, err *error) {
+		if name == "planner" {
+			res.ExitCode = 1
+		}
+	}
+	f.r.stages()
+	if st := f.stage("planner"); st.State != "FAIL" || st.Reason != "PROCESS_OR_DIAGNOSTIC" {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Revision 7: planner dependency install (sub-step planner_deps of the planner stage).
+// ---------------------------------------------------------------------------
+
+func depsSpec(e *acqEnv) (process.Spec, bool) {
+	for _, s := range e.specs {
+		if len(s.Argv) > 1 && strings.HasSuffix(filepath.ToSlash(s.Argv[1]), "/npm-cli.js") {
+			return s, true
+		}
+	}
+	return process.Spec{}, false
+}
+
+func TestPlannerDepsRunsExactNpmCiBeforeThePlannerTest(t *testing.T) {
+	e := newAcq(t)
+	e.r.stages()
+	s, ok := depsSpec(e)
+	if !ok {
+		t.Fatal("npm ci never launched")
+	}
+	want := []string{"/fake/node", "/fake/node_modules/npm/bin/npm-cli.js", "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier"}
+	if got := filepath.ToSlash(strings.Join(s.Argv, "\x00")); got != strings.Join(want, "\x00") {
+		t.Fatalf("argv %q", s.Argv)
+	}
+	if s.Root != e.r.source || s.Cwd != "planner" {
+		t.Fatalf("npm ci must run in the planner package dir of the verified source: %+v", s)
+	}
+	if s.Timeout <= 0 || s.Timeout > 5*time.Minute || s.OutputLimit != 1<<20 {
+		t.Fatalf("unbounded install: %v %d", s.Timeout, s.OutputLimit)
+	}
+	// Exact environment: child env + the four npm variables, nothing else, no token.
+	base := e.r.childEnv()
+	for k, v := range s.Env {
+		if bv, in := base[k]; in {
+			if bv != v {
+				t.Fatalf("child env %s changed", k)
+			}
+			continue
+		}
+		switch k {
+		case "npm_config_registry":
+			if v != "https://registry.npmjs.org/" {
+				t.Fatalf("registry %q", v)
+			}
+		case "npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig":
+			if !strings.HasPrefix(v, e.r.result+string(filepath.Separator)) {
+				t.Fatalf("%s outside the driver-owned result root: %s", k, v)
+			}
+		default:
+			t.Fatalf("unexpected variable %s", k)
+		}
+	}
+	if len(s.Env) != len(base)+4 {
+		t.Fatalf("env size %d", len(s.Env))
+	}
+	for _, k := range []string{"npm_config_userconfig", "npm_config_globalconfig"} {
+		b, err := os.ReadFile(s.Env[k])
+		if err != nil || len(b) != 0 {
+			t.Fatalf("%s must be an empty driver-owned file: %v %q", k, err, b)
+		}
+	}
+	if st, err := os.Stat(s.Env["npm_config_cache"]); err != nil || !st.IsDir() {
+		t.Fatalf("cache dir: %v", err)
+	}
+	// The same checks that process.Run applies pass for the real spec and fail for tampering.
+	if err := process.ValidateArgv(s.Argv); err != nil {
+		t.Fatal(err)
+	}
+	if err := process.ValidateNPMInstallEnv(s.Argv, s.Env); err != nil {
+		t.Fatal(err)
+	}
+	tampered := map[string]string{}
+	for k, v := range s.Env {
+		tampered[k] = v
+	}
+	tampered["npm_config_registry"] = "https://example.invalid/"
+	if process.ValidateNPMInstallEnv(s.Argv, tampered) == nil {
+		t.Fatal("other registry admitted")
+	}
+	// Order and record: planner_deps first, then the planner test, ledger keeps seven stages.
+	if got := collapse(e.calls); !reflect.DeepEqual(got[len(got)-2:], []string{"planner_deps", "planner"}) {
+		t.Fatalf("calls %v", got)
+	}
+	st := e.stage("planner")
+	if st.State != "PASS" || len(st.Subrecords) != 1 || st.Subrecords[0].Name != "planner_deps" || st.Subrecords[0].State != "PASS" || st.Subrecords[0].Outcome == nil {
+		t.Fatalf("planner %+v", st)
+	}
+	if len(e.r.L.Stages) != 7 {
+		t.Fatalf("stage count %d", len(e.r.L.Stages))
+	}
+	// Installed or not, a skipped test still fails (no skip-as-pass).
+	f := newAcq(t)
+	f.plannerStdout = func() *string { x := tapSummary(1, 0, 0, 0, 1, 0); return &x }()
+	f.r.stages()
+	if p := f.stage("planner"); p.State != "FAIL" || p.Reason != "PLANNER_TEST_SKIPPED" {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestPlannerDepsFailuresAreFixedReasonsAndNeverSkipOrPass(t *testing.T) {
+	cases := []struct {
+		name, reason string
+		hook         func(res *process.Result, err *error)
+		noInstall    bool
+	}{
+		{"exit 1", "PLANNER_DEPS_FAILED", func(res *process.Result, _ *error) { res.ExitCode = 1 }, false},
+		{"not observed", "PLANNER_DEPS_FAILED", func(res *process.Result, _ *error) { res.ExitObserved = false }, false},
+		{"capture incomplete", "PLANNER_DEPS_FAILED", func(res *process.Result, _ *error) { res.CaptureComplete = false }, false},
+		{"cleanup incomplete", "PLANNER_DEPS_FAILED", func(res *process.Result, _ *error) { res.CleanupComplete = false }, false},
+		{"run error", "PLANNER_DEPS_FAILED", func(_ *process.Result, err *error) { *err = process.ErrCapture }, false},
+		{"refused", "PLANNER_DEPS_REFUSED", func(_ *process.Result, err *error) { *err = process.ErrInvalid }, false},
+		{"timeout", "PLANNER_DEPS_TIMEOUT", func(res *process.Result, _ *error) { res.TimedOut = true }, false},
+		{"output limit", "PLANNER_DEPS_OUTPUT_LIMIT", func(res *process.Result, _ *error) { res.Overflow = true }, false},
+		{"exit 0 but nothing installed", "PLANNER_DEPS_INCOMPLETE", nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAcq(t)
+			e.noInstall = tc.noInstall
+			e.hook = func(name, sub string, res *process.Result, err *error) {
+				if name == "planner_deps" && tc.hook != nil {
+					tc.hook(res, err)
+				}
+			}
+			e.r.stages()
+			st := e.stage("planner")
+			if st.State != "FAIL" || st.Reason != tc.reason || len(st.Subrecords) != 1 || st.Subrecords[0].Name != "planner_deps" || st.Subrecords[0].State != "FAIL" || st.Subrecords[0].Reason != tc.reason {
+				t.Fatalf("planner %+v", st)
+			}
+			if !regexp.MustCompile(`^[A-Z_]{1,40}$`).MatchString(st.Reason) {
+				t.Fatalf("reason shape %q", st.Reason)
+			}
+			for _, c := range e.calls {
+				if c == "planner" {
+					t.Fatal("the planner test ran after a failed install")
+				}
+			}
+			e.r.setVerdict()
+			if e.r.L.TestVerdict != "FAIL" || e.r.L.Overall != "FAIL" {
+				t.Fatalf("a failed install must fail the run: %+v", e.r.L)
+			}
+		})
+	}
+}
+
+func TestPlannerDepsNotLaunchedWhenUnsafeOrOutOfTime(t *testing.T) {
+	// An unsafe earlier outcome blocks planner and its install (existing continuation rule).
+	r, e := fixtureRunner(t, "go_build", "cleanup", false)
+	r.stages()
+	if _, ok := depsSpec(e); ok {
+		t.Fatal("npm ci launched after an unsafe outcome")
+	}
+	// Past the finalization reserve nothing is launched either.
+	f := newAcq(t)
+	f.r.A.Deadline = time.Now().Add(-time.Minute).Format(time.RFC3339)
+	f.r.stages()
+	if _, ok := depsSpec(f); ok {
+		t.Fatal("npm ci launched past the deadline")
+	}
+	// The install budget never exceeds what is left before the reserve.
+	g := newAcq(t)
+	g.r.A.Deadline = time.Now().Add(settlementReserve + 40*time.Second).Format(time.RFC3339)
+	g.r.stages()
+	if s, ok := depsSpec(g); ok && s.Timeout > 40*time.Second {
+		t.Fatalf("install budget %v exceeds the remaining time", s.Timeout)
+	}
+}
+
+func TestPlannerDepsRequiresTheCommittedLockfileAndNeverCreatesOne(t *testing.T) {
+	for _, drop := range []string{"package-lock.json", "package.json"} {
+		e := newAcq(t)
+		src := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(src, "planner"), 0700)
+		for _, f := range []string{"package-lock.json", "package.json"} {
+			if f != drop {
+				_ = os.WriteFile(filepath.Join(src, "planner", f), []byte("{}"), 0600)
+			}
+		}
+		e.r.source = src
+		sub := e.r.plannerDeps(time.Hour)
+		if sub.State != "FAIL" || sub.Reason != "PLANNER_LOCKFILE_MISSING" || sub.Outcome != nil || len(e.specs) != 0 {
+			t.Fatalf("%s missing: %+v specs=%d", drop, sub, len(e.specs))
+		}
+		if _, err := os.Lstat(filepath.Join(src, "planner", drop)); err == nil {
+			t.Fatalf("%s was invented", drop)
+		}
+	}
 }

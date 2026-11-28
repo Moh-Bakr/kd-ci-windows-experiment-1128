@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/keeldock-platform/ci-kit/internal/process"
@@ -99,6 +100,7 @@ type Receipt struct {
 	Identity                Identity          `json:"identity"`
 	Tools                   map[string]string `json:"tools"`
 	ResultRoot              string            `json:"result_root"`
+	TrustedBase             string            `json:"trusted_base"`
 	Deadline                string            `json:"deadline"`
 	Bootstrap               BootstrapEvidence `json:"bootstrap"`
 	Credentials             CredentialPolicy  `json:"credentials"`
@@ -217,9 +219,12 @@ type Ledger struct {
 type Args struct {
 	ID                                     Identity
 	Root, Receipt, Go, Node, Git, Deadline string
-	GitSHA256, GitVersion                  string
-	ManifestSHA256, BinarySHA256           string
-	InventorySHA256                        string
+	// TrustedBase is the root-supplied runner temp directory (RUNNER_TEMP). The no-link
+	// ancestor walk stops here (inclusive); provider-owned ancestors above it are not checked.
+	TrustedBase                  string
+	GitSHA256, GitVersion        string
+	ManifestSHA256, BinarySHA256 string
+	InventorySHA256              string
 }
 type Runner struct {
 	A      Args
@@ -228,6 +233,11 @@ type Runner struct {
 	Run    func(context.Context, process.Spec) (process.Result, error)
 	Native func(*Runner) NativeCheck
 	Self   func() (string, error)
+	// Rename and Pause are the ledger-publish seams (production: os.Rename, time.Sleep).
+	Rename func(oldPath, newPath string) error
+	Pause  func(time.Duration)
+	// Notes are fixed non-fatal reason lines (also printed to stderr).
+	Notes  []string
 	result string
 	source string
 	// sourceDir is the owned acquisition directory; source becomes sourceDir only
@@ -261,6 +271,10 @@ var reservedDeviceNames = map[string]bool{"con": true, "prn": true, "aux": true,
 
 func main() {
 	if e := entry(); e != nil {
+		// One fixed, path-free reason line (only [A-Z0-9_:]) precedes the generic token.
+		if c := reasonLine(e); c != "" {
+			fmt.Fprintln(os.Stderr, c)
+		}
 		fmt.Fprintln(os.Stderr, "EXPERIMENT_DRIVER_FAILED")
 		os.Exit(2)
 	}
@@ -268,11 +282,60 @@ func main() {
 func entry() error {
 	a, e := parseArgs()
 	if e != nil {
-		return e
+		return refuse("ARGS", e)
 	}
-	r := Runner{A: a, Now: time.Now, Run: process.Run, Native: nativeHost, Self: os.Executable}
+	r := Runner{A: a, Now: time.Now, Run: trustedRun(a.TrustedBase, process.Run), Native: nativeHost, Self: os.Executable, Rename: os.Rename, Pause: time.Sleep}
 	return r.execute()
 }
+
+// trustedRun stamps the root-supplied trusted base on every owned process, which only
+// narrows the no-link ancestor walk of its Root and ResultDir.
+func trustedRun(base string, run func(context.Context, process.Spec) (process.Result, error)) func(context.Context, process.Spec) (process.Result, error) {
+	return func(ctx context.Context, s process.Spec) (process.Result, error) {
+		s.TrustedBase = base
+		return run(ctx, s)
+	}
+}
+
+// refusal is one fixed, path-free driver setup refusal. Code is drawn from a constant
+// set; Errno is the bare OS error number of an underlying syscall error, or 0.
+type refusal struct {
+	Code  string
+	Errno uintptr
+	Err   error
+}
+
+func (f *refusal) Error() string { return "driver refusal " + f.Code }
+func (f *refusal) Unwrap() error { return f.Err }
+
+// refuse tags err with a fixed reason code. A nil err stays nil.
+func refuse(code string, err error) error {
+	if err == nil {
+		return nil
+	}
+	f := &refusal{Code: code, Err: err}
+	var en syscall.Errno
+	if errors.As(err, &en) {
+		f.Errno = uintptr(en)
+	}
+	return f
+}
+
+// reasonLine renders DRIVER_SETUP_REFUSAL:<CODE>[:E<errno>], or "" for an untagged error.
+func reasonLine(err error) string {
+	var f *refusal
+	if !errors.As(err, &f) || !refusalCodeRE.MatchString(f.Code) {
+		return ""
+	}
+	line := "DRIVER_SETUP_REFUSAL:" + f.Code
+	if f.Errno != 0 && f.Errno < 1<<20 {
+		line += ":E" + strconv.FormatUint(uint64(f.Errno), 10)
+	}
+	return line
+}
+
+var refusalCodeRE = regexp.MustCompile(`^[A-Z0-9_]{1,40}$`)
+
 func parseArgs() (Args, error) {
 	var a Args
 	flag.StringVar(&a.ID.Repo, "repo", "", "")
@@ -295,6 +358,7 @@ func parseArgs() (Args, error) {
 	flag.StringVar(&a.BinarySHA256, "binary-sha256", "", "")
 	flag.StringVar(&a.InventorySHA256, "inventory-sha256", "", "")
 	flag.StringVar(&a.Deadline, "deadline", "", "")
+	flag.StringVar(&a.TrustedBase, "trusted-base", "", "")
 	flag.Parse()
 	return a, validateArgs(a)
 }
@@ -310,10 +374,14 @@ func validateArgs(a Args) error {
 	if !gitVersionRE.MatchString(a.GitVersion) {
 		return errors.New("git version binding")
 	}
-	for _, p := range []string{a.Root, a.Receipt, a.Go, a.Node, a.Git} {
+	for _, p := range []string{a.Root, a.Receipt, a.Go, a.Node, a.Git, a.TrustedBase} {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 			return errors.New("absolute path")
 		}
+	}
+	// The result root is exactly <trusted base>/kd-windows-experiment/<run>; the base is never a volume root.
+	if a.TrustedBase == filepath.Dir(a.TrustedBase) || filepath.Dir(filepath.Dir(a.Root)) != a.TrustedBase {
+		return errors.New("trusted base")
 	}
 	_, e := time.Parse(time.RFC3339, a.Deadline)
 	return e
@@ -358,47 +426,81 @@ func validateParentEnv(env []string) error {
 func (r *Runner) checkTools() error {
 	for _, p := range []string{r.A.Go, r.A.Node, r.A.Git} {
 		st, e := os.Lstat(p)
-		if e != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("invalid tool path")
+		if e != nil || !st.Mode().IsRegular() || process.IsLinkMode(st.Mode()) {
+			return refuse("TOOL_PATH", errors.New("invalid tool path"))
 		}
 	}
 	h, _, e := hashFile(r.A.Git, hardMaxFileBytes)
 	if e != nil || h != r.A.GitSHA256 {
-		return errors.New("git binding")
+		return refuse("GIT_BINDING", errors.New("git binding"))
 	}
 	return nil
 }
+
+// execute runs the driver. Every setup refusal is tagged with a fixed reason code and,
+// when the result root itself is a plain directory, also recorded in a minimal
+// bootstrap-side record so the finalizer can report it when no ledger exists.
 func (r *Runner) execute() error {
+	e := r.executeInner()
+	var f *refusal
+	if errors.As(e, &f) {
+		r.recordRefusal(reasonLine(e))
+	}
+	return e
+}
+
+// refusalRecordName is the minimal bootstrap-side record: one line, [A-Z0-9_:] only.
+const refusalRecordName = "driver-refusal.txt"
+
+func (r *Runner) recordRefusal(line string) {
+	if line == "" || r.A.Root == "" {
+		return
+	}
+	st, e := os.Lstat(r.A.Root)
+	if e != nil || !st.IsDir() || process.IsLinkMode(st.Mode()) {
+		return
+	}
+	f, e := process.CreatePrivateFile(filepath.Join(r.A.Root, refusalRecordName))
+	if e != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Close()
+}
+
+func (r *Runner) executeInner() error {
 	r.L = Ledger{Schema: 1, AcquisitionMode: acquisitionMode, Identity: r.A.ID, TestVerdict: "INCOMPLETE", OwnerCleanup: "PENDING", Overall: "PENDING_OWNER_CLEANUP"}
 	r.result = r.A.Root
 	// Before source verification the only working directory is the protected root.
 	r.source = r.A.Root
 	if r.A.Receipt != filepath.Join(r.result, "bootstrap.json") {
-		return errors.New("receipt path")
+		return refuse("RECEIPT_PATH", errors.New("receipt path"))
 	}
 	if e := r.validateReceipt(); e != nil {
 		return e
 	}
 	if filepath.Base(r.result) != r.A.ID.RunID+"-"+r.A.ID.Attempt+"-"+r.A.ID.Arch || filepath.Base(filepath.Dir(r.result)) != "kd-windows-experiment" || !process.UserOnly(r.result, true) {
-		return errors.New("result root ACL")
+		return refuse("RESULT_ROOT_ACL", errors.New("result root ACL"))
 	}
-	if _, e := process.SafePath(r.result, "."); e != nil {
-		return errors.New("unsafe result path")
+	// The ancestor walk covers the result root and every component up to and including the
+	// root-supplied trusted base (RUNNER_TEMP); provider-owned ancestors above it are not walked.
+	if _, e := process.SafePathFrom(r.A.TrustedBase, r.result, "."); e != nil {
+		return refuse("UNSAFE_RESULT_PATH", errors.New("unsafe result path"))
 	}
 	if _, e := os.Lstat(filepath.Join(r.result, "ledger.json")); !os.IsNotExist(e) {
-		return errors.New("stale ledger")
+		return refuse("STALE_LEDGER", errors.New("stale ledger"))
 	}
 	if e := r.checkEnvironment(); e != nil {
-		return e
+		return refuse("PARENT_ENV", e)
 	}
 	if e := r.checkTools(); e != nil {
 		return e
 	}
 	if e := r.validateBootstrap(); e != nil {
-		return e
+		return refuse("BOOTSTRAP_FILES", e)
 	}
 	if e := r.makeChildHomes(); e != nil {
-		return e
+		return refuse("CHILD_HOMES", e)
 	}
 	r.stages()
 	r.setVerdict()
@@ -429,20 +531,20 @@ func decodeReceipt(b []byte) (Receipt, error) {
 }
 func (r *Runner) validateReceipt() error {
 	st, se := os.Lstat(r.A.Receipt)
-	if se != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 || !process.UserOnly(r.A.Receipt, false) {
-		return errors.New("receipt ACL or type")
+	if se != nil || !st.Mode().IsRegular() || process.IsLinkMode(st.Mode()) || !process.UserOnly(r.A.Receipt, false) {
+		return refuse("RECEIPT_ACL", errors.New("receipt ACL or type"))
 	}
 	b, e := readBounded(r.A.Receipt, 1<<20)
 	if e != nil {
-		return e
+		return refuse("RECEIPT_READ", e)
 	}
 	q, e := decodeReceipt(b)
 	if e != nil || checkReceipt(q, r.A) != nil {
-		return errors.New("bootstrap evidence incomplete")
+		return refuse("RECEIPT_CONTRACT", errors.New("bootstrap evidence incomplete"))
 	}
 	end, e := time.Parse(time.RFC3339, r.A.Deadline)
 	if e != nil || r.Now().After(end.Add(-settlementReserve)) {
-		return errors.New("insufficient finalization reserve")
+		return refuse("FINALIZATION_RESERVE", errors.New("insufficient finalization reserve"))
 	}
 	return nil
 }
@@ -451,7 +553,7 @@ func (r *Runner) validateReceipt() error {
 // retired key field is never accepted as evidence; each required value is checked.
 func checkReceipt(q Receipt, a Args) error {
 	bad := errors.New("receipt contract")
-	if q.Schema != receiptSchemaVersion || q.Contract != contractID || q.AcquisitionMode != acquisitionMode || q.Identity != a.ID || q.ResultRoot != a.Root || q.Deadline != a.Deadline {
+	if q.Schema != receiptSchemaVersion || q.Contract != contractID || q.AcquisitionMode != acquisitionMode || q.Identity != a.ID || q.ResultRoot != a.Root || q.TrustedBase != a.TrustedBase || q.Deadline != a.Deadline {
 		return bad
 	}
 	if len(q.Tools) != 3 || q.Tools["go"] != a.Go || q.Tools["node"] != a.Node || q.Tools["git"] != a.Git {
@@ -504,13 +606,13 @@ func hashFile(p string, limit int64) (string, int64, error) {
 func (r *Runner) validateBootstrap() error {
 	bad := errors.New("bootstrap files")
 	dir := filepath.Join(r.A.Root, bootstrapDirName)
-	if st, e := os.Lstat(dir); e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 || !process.UserOnly(dir, true) {
+	if st, e := os.Lstat(dir); e != nil || !st.IsDir() || process.IsLinkMode(st.Mode()) || !process.UserOnly(dir, true) {
 		return bad
 	}
 	read := func(name, want string) ([]byte, error) {
 		p := filepath.Join(dir, name)
 		st, e := os.Lstat(p)
-		if e != nil || !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 || !process.UserOnly(p, false) {
+		if e != nil || !st.Mode().IsRegular() || process.IsLinkMode(st.Mode()) || !process.UserOnly(p, false) {
 			return nil, bad
 		}
 		b, e := readBounded(p, maxSmallBootstrap)
@@ -702,7 +804,122 @@ func (r *Runner) stages() {
 	// ordinary failures can continue, but any unsafe preceding outcome blocks.
 	r.command("go_vet", r.A.Go, []string{"vet", "./..."}, 3*time.Minute, false, false)
 	r.command("go_build", r.A.Go, []string{"build", "./..."}, 3*time.Minute, false, false)
-	r.command("planner", r.A.Node, []string{"--test", "planner/adapter.test.cjs"}, 3*time.Minute, false, false)
+	r.planner()
+}
+
+const (
+	// plannerDepsBudget bounds the one npm ci. Stage caps (about 20 minutes) plus this fit
+	// the 40-minute launch window; the remaining deadline always caps it further.
+	plannerDepsBudget      = 5 * time.Minute
+	plannerDepsOutputLimit = 1 << 20
+)
+
+// Fixed reason codes of the planner dependency install (sub-step planner_deps of the
+// planner stage). Any of them fails the planner stage; none is ever a skip-as-pass.
+const (
+	reasonDepsLockfile   = "PLANNER_LOCKFILE_MISSING"
+	reasonDepsSetup      = "PLANNER_DEPS_SETUP"
+	reasonDepsRefused    = "PLANNER_DEPS_REFUSED"
+	reasonDepsTimeout    = "PLANNER_DEPS_TIMEOUT"
+	reasonDepsOutput     = "PLANNER_DEPS_OUTPUT_LIMIT"
+	reasonDepsFailed     = "PLANNER_DEPS_FAILED"
+	reasonDepsIncomplete = "PLANNER_DEPS_INCOMPLETE"
+)
+
+// planner installs the committed planner lockfile (npm ci, owned by process.Run) and then
+// runs the Node test, so the adapter test genuinely executes. The install is a recorded
+// sub-step of the planner stage, which keeps the seven-stage ledger contract unchanged.
+func (r *Runner) planner() {
+	const name = "planner"
+	if !r.prerequisitePassed(name) || !r.safeOwned() {
+		r.append(Stage{Name: name, State: "BLOCKED", Reason: "UNSAFE_PREREQUISITE"})
+		return
+	}
+	limit := mustTime(r.A.Deadline).Sub(r.Now()) - settlementReserve
+	if limit <= 0 {
+		r.append(Stage{Name: name, State: "BLOCKED", Reason: "FINALIZATION_RESERVE"})
+		return
+	}
+	sub := r.plannerDeps(limit)
+	if sub.State != "PASS" {
+		r.append(Stage{Name: name, State: "FAIL", Reason: sub.Reason, Subrecords: []Subrecord{sub}})
+		return
+	}
+	r.commandChecked(name, r.A.Node, []string{"--test", "--test-reporter=tap", "planner/adapter.test.cjs"}, 3*time.Minute, false, false, plannerVerdict)
+	last := &r.L.Stages[len(r.L.Stages)-1]
+	last.Subrecords = append([]Subrecord{sub}, last.Subrecords...)
+}
+
+// npmCLIPath is the npm CLI script inside the pinned Node toolchain directory.
+func (r *Runner) npmCLIPath() string {
+	return filepath.Join(filepath.Dir(r.A.Node), "node_modules", "npm", "bin", "npm-cli.js")
+}
+
+// plannerDepsSpec is the exact process specification of the install. Its environment is the
+// minimal child environment plus only the four admitted npm variables: the public registry,
+// a driver-owned cache directory and two empty driver-owned config files. No token is set.
+func (r *Runner) plannerDepsSpec(budget time.Duration, resultDir string) process.Spec {
+	env := r.childEnv()
+	env["npm_config_registry"] = process.NPMRegistry
+	env["npm_config_cache"] = filepath.Join(r.result, "npm-cache")
+	env["npm_config_userconfig"] = filepath.Join(r.result, "npm-userconfig")
+	env["npm_config_globalconfig"] = filepath.Join(r.result, "npm-globalconfig")
+	return process.Spec{
+		Argv: []string{r.A.Node, r.npmCLIPath(), "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier"},
+		Root: r.source, Cwd: "planner", ResultDir: resultDir, Env: env, Timeout: budget, OutputLimit: plannerDepsOutputLimit,
+	}
+}
+
+func (r *Runner) plannerDeps(limit time.Duration) Subrecord {
+	const name = "planner_deps"
+	fail := func(reason string, o *Outcome) Subrecord {
+		return Subrecord{Name: name, State: "FAIL", Reason: reason, Outcome: o}
+	}
+	// The committed lockfile is the only input; none is ever created here.
+	for _, f := range []string{"package.json", "package-lock.json"} {
+		st, e := os.Lstat(filepath.Join(r.source, "planner", f))
+		if e != nil || !st.Mode().IsRegular() || process.IsLinkMode(st.Mode()) {
+			return fail(reasonDepsLockfile, nil)
+		}
+	}
+	budget := plannerDepsBudget
+	if budget > limit {
+		budget = limit
+	}
+	dir := filepath.Join(r.result, "stage-planner_deps")
+	if e := process.MakePrivateDir(dir); e != nil {
+		return fail(reasonDepsSetup, nil)
+	}
+	if e := process.MakePrivateDir(filepath.Join(r.result, "npm-cache")); e != nil {
+		return fail(reasonDepsSetup, nil)
+	}
+	for _, f := range []string{"npm-userconfig", "npm-globalconfig"} {
+		fh, e := process.CreatePrivateFile(filepath.Join(r.result, f))
+		if e != nil {
+			return fail(reasonDepsSetup, nil)
+		}
+		if fh.Close() != nil {
+			return fail(reasonDepsSetup, nil)
+		}
+	}
+	res, e := r.Run(context.Background(), r.plannerDepsSpec(budget, filepath.Join(dir, "capture")))
+	o := processOutcome(res)
+	switch {
+	case e != nil && errors.Is(e, process.ErrInvalid):
+		return fail(reasonDepsRefused, &o)
+	case res.TimedOut:
+		return fail(reasonDepsTimeout, &o)
+	case res.Overflow:
+		return fail(reasonDepsOutput, &o)
+	case e != nil || res.ExitCode != 0 || !res.ExitObserved || !res.CaptureComplete || !res.CleanupComplete:
+		return fail(reasonDepsFailed, &o)
+	}
+	// Postcondition: the package the adapter test requires is really installed.
+	st, se := os.Lstat(filepath.Join(r.source, "planner", "node_modules", "@nx", "devkit", "package.json"))
+	if se != nil || !st.Mode().IsRegular() || process.IsLinkMode(st.Mode()) {
+		return fail(reasonDepsIncomplete, &o)
+	}
+	return Subrecord{Name: name, State: "PASS", Outcome: &o}
 }
 func state(ok bool) string {
 	if ok {
@@ -757,6 +974,41 @@ func (r *Runner) prerequisitePassed(next string) bool {
 	return true
 }
 func (r *Runner) command(name, tool string, args []string, budget time.Duration, blocked, diagnostic bool) {
+	r.commandChecked(name, tool, args, budget, blocked, diagnostic, nil)
+}
+
+// plannerVerdict reads the TAP summary of the Node test run. node --test exits 0 when the
+// only test is skipped (the reviewed dependencies are not provisioned in this experiment),
+// so a clean exit alone is never a PASS: at least one test must have passed and none may
+// be skipped, failed, cancelled, todo or missing from the summary.
+func plannerVerdict(stdout []byte) string {
+	n := map[string]int{}
+	for _, l := range strings.Split(string(stdout), "\n") {
+		f := strings.Fields(strings.TrimSpace(l))
+		if len(f) == 3 && f[0] == "#" {
+			if v, e := strconv.Atoi(f[2]); e == nil && v >= 0 {
+				n[f[1]] = v
+			}
+		}
+	}
+	for _, k := range []string{"tests", "pass", "fail", "cancelled", "skipped", "todo"} {
+		if _, ok := n[k]; !ok {
+			return "PLANNER_RESULT_UNPARSEABLE"
+		}
+	}
+	switch {
+	case n["skipped"] > 0:
+		return "PLANNER_TEST_SKIPPED"
+	case n["fail"] > 0 || n["cancelled"] > 0 || n["todo"] > 0 || n["pass"] < 1 || n["pass"] != n["tests"]:
+		return "PLANNER_TEST_NOT_PASSED"
+	}
+	return ""
+}
+
+// commandChecked is command plus an optional verdict over the captured stdout. A non-empty
+// verdict reason turns an otherwise clean process outcome into FAIL with that reason; the
+// original process outcome is still retained.
+func (r *Runner) commandChecked(name, tool string, args []string, budget time.Duration, blocked, diagnostic bool, verdict func([]byte) string) {
 	// Re-evaluate all required boundaries and every previous process outcome
 	// before every command, including immediately after vet and build.
 	if blocked || !r.prerequisitePassed(name) || !r.safeOwned() {
@@ -786,10 +1038,19 @@ func (r *Runner) command(name, tool string, args []string, budget time.Duration,
 		o.SafeDiagnostic = records
 		ok = ok && e == nil && res.ExitCode == 0 && res.CaptureComplete && res.CleanupComplete && !res.TimedOut && !res.Overflow
 	}
-	st := Stage{Name: name, State: state(ok), Outcome: &o}
-	if !ok {
-		st.Reason = "PROCESS_OR_DIAGNOSTIC"
+	reason := ""
+	if ok && verdict != nil {
+		out, ve := readBounded(res.StdoutPath, 1<<20)
+		if ve != nil {
+			reason = "PLANNER_RESULT_UNPARSEABLE"
+		} else {
+			reason = verdict(out)
+		}
+		ok = reason == ""
+	} else if !ok {
+		reason = "PROCESS_OR_DIAGNOSTIC"
 	}
+	st := Stage{Name: name, State: state(ok), Outcome: &o, Reason: reason}
 	r.append(st)
 }
 
@@ -814,6 +1075,7 @@ func (r *Runner) gitBase() []string {
 		"-c", "protocol.https.allow=always",
 		"-c", "protocol.version=2",
 		"-c", "http.followRedirects=false",
+		"-c", "http.sslBackend=schannel",
 		"-c", "http.sslVerify=true",
 		"-c", "http.proxy=",
 		"-c", "http.extraHeader=",
@@ -1050,7 +1312,7 @@ func inspectTree(b []byte, inv Inventory) (map[string]treeEntry, string) {
 // then verifies every raw file byte against the independently bound inventory
 // and the root-supplied canonical executable-source map.
 func (r *Runner) verifyWorktree(entries map[string]treeEntry) string {
-	if st, e := os.Lstat(filepath.Join(r.sourceDir, ".git")); e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+	if st, e := os.Lstat(filepath.Join(r.sourceDir, ".git")); e != nil || !st.IsDir() || process.IsLinkMode(st.Mode()) {
 		return "GIT_METADATA_REFUSED"
 	}
 	return r.verifyFiles(entries)
@@ -1256,29 +1518,107 @@ func (r *Runner) anyFail() bool {
 	}
 	return false
 }
+
+const (
+	publishRenameAttempts = 3
+	publishRenamePause    = 250 * time.Millisecond
+)
+
+func (r *Runner) rename(from, to string) error {
+	if r.Rename != nil {
+		return r.Rename(from, to)
+	}
+	return os.Rename(from, to)
+}
+func (r *Runner) pause(d time.Duration) {
+	if r.Pause != nil {
+		r.Pause(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+// note reports one fixed, path-free, non-fatal reason line (also kept for tests).
+func (r *Runner) note(line string) {
+	r.Notes = append(r.Notes, line)
+	fmt.Fprintln(os.Stderr, line)
+}
+
+// publish writes the ledger exclusively: same-directory private temp file, synced and
+// closed before it is renamed. A failed rename is retried (a scanner or indexer can hold
+// the fresh file briefly on Windows); if every rename fails the bytes are written with an
+// exclusive create and read back, and the fallback is always reported as a reason line.
+// Nothing here succeeds silently on a degraded path, and a failed path never leaves a
+// partial ledger.json behind.
 func (r *Runner) publish() error {
 	p := filepath.Join(r.result, "ledger.json")
 	if _, e := os.Lstat(p); !os.IsNotExist(e) {
-		return errors.New("ledger exists")
+		return refuse("PUBLISH_EXISTS", errors.New("ledger exists"))
 	}
-	f, e := process.CreatePrivateFile(p + ".tmp")
+	tmp := p + ".tmp"
+	f, e := process.CreatePrivateFile(tmp)
 	if e != nil {
-		return e
+		return refuse("PUBLISH_CREATE", e)
 	}
 	b, e := json.MarshalIndent(r.L, "", "  ")
 	if e == nil {
 		_, e = f.Write(b)
 	}
+	if e == nil {
+		e = f.Sync()
+	}
 	ce := f.Close()
 	if e != nil {
-		return e
+		_ = os.Remove(tmp)
+		return refuse("PUBLISH_WRITE", e)
 	}
 	if ce != nil {
-		return ce
+		_ = os.Remove(tmp)
+		return refuse("PUBLISH_CLOSE", ce)
 	}
-	if e = os.Rename(p+".tmp", p); e != nil {
-		return e
+	var re error
+	for i := 0; i < publishRenameAttempts; i++ {
+		if re = r.rename(tmp, p); re == nil {
+			return nil
+		}
+		if i+1 < publishRenameAttempts {
+			r.pause(publishRenamePause)
+		}
 	}
+	// Fallback: exclusive create of the final name, write, sync, close, read back.
+	fb := func() error {
+		out, e := process.CreatePrivateFile(p)
+		if e != nil {
+			return e
+		}
+		_, e = out.Write(b)
+		if e == nil {
+			e = out.Sync()
+		}
+		if ce := out.Close(); e == nil {
+			e = ce
+		}
+		if e != nil {
+			_ = os.Remove(p)
+			return e
+		}
+		got, e := os.ReadFile(p)
+		if e != nil || !bytes.Equal(got, b) {
+			_ = os.Remove(p)
+			return errors.New("ledger readback")
+		}
+		return nil
+	}
+	if e := fb(); e != nil {
+		return refuse("PUBLISH_RENAME", re)
+	}
+	_ = os.Remove(tmp)
+	line := "DRIVER_SETUP_NOTE:PUBLISH_RENAME_FALLBACK"
+	var en syscall.Errno
+	if errors.As(re, &en) && en != 0 && en < 1<<20 {
+		line += ":E" + strconv.FormatUint(uint64(en), 10)
+	}
+	r.note(line)
 	return nil
 }
 func mustTime(s string) time.Time { t, _ := time.Parse(time.RFC3339, s); return t }
@@ -1294,13 +1634,56 @@ func nativeQuery(want, goos, native string, emulated bool) (bool, string) {
 	}
 	return true, ""
 }
+
+// nativeRegisterKey is the machine-level registry key whose PROCESSOR_ARCHITECTURE value
+// names the real hardware architecture; emulation does not change it.
+const nativeRegisterKey = process.NativeArchRegistryKey
+
+// nativeArgv is the one fixed native-architecture query: reg.exe by absolute path under
+// SYSTEMROOT\System32 with fixed arguments. It is exactly the shape that the process
+// owner's argv policy admits for reg.exe (tests push this very argv through the real validator).
+func nativeArgv(systemRoot string) ([]string, bool) {
+	if systemRoot == "" || !filepath.IsAbs(systemRoot) || filepath.Clean(systemRoot) != systemRoot {
+		return nil, false
+	}
+	reg := filepath.Join(systemRoot, "System32", "reg.exe")
+	return []string{reg, "query", nativeRegisterKey, "/v", "PROCESSOR_ARCHITECTURE"}, true
+}
+
+// parseNativeArch parses reg.exe query output strictly. Accepted output is exactly the
+// key header line followed by one value line of three whitespace-separated fields
+// PROCESSOR_ARCHITECTURE, REG_SZ, <value>; blank lines are ignored and nothing else
+// is. AMD64 maps to amd64, ARM64 to arm64; anything else returns "".
+func parseNativeArch(out []byte) string {
+	lines := []string{}
+	for _, l := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 2 || !strings.EqualFold(lines[0], `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`) {
+		return ""
+	}
+	f := strings.Fields(lines[1])
+	if len(f) != 3 || f[0] != "PROCESSOR_ARCHITECTURE" || f[1] != "REG_SZ" {
+		return ""
+	}
+	return map[string]string{"AMD64": "amd64", "ARM64": "arm64"}[f[2]]
+}
+
 func nativeHost(r *Runner) NativeCheck {
 	if runtime.GOOS != "windows" {
 		return NativeCheck{Reason: "OS_MISMATCH"}
 	}
-	ps := filepath.Join(os.Getenv("SYSTEMROOT"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	if !filepath.IsAbs(ps) {
-		return NativeCheck{Reason: "POWERSHELL_PATH_UNAVAILABLE"}
+	return r.nativeQueryHost(os.Getenv("SYSTEMROOT"))
+}
+
+// nativeQueryHost launches the fixed reg.exe query through the process owner and
+// classifies the outcome; separated from nativeHost so tests drive it on any OS.
+func (r *Runner) nativeQueryHost(systemRoot string) NativeCheck {
+	argv, ok := nativeArgv(systemRoot)
+	if !ok {
+		return NativeCheck{Reason: "SYSTEMROOT_PATH_UNAVAILABLE"}
 	}
 	dir := filepath.Join(r.result, "stage-native-host")
 	if process.MakePrivateDir(dir) != nil {
@@ -1314,7 +1697,7 @@ func nativeHost(r *Runner) NativeCheck {
 	if budget > left {
 		budget = left
 	}
-	res, e := r.Run(context.Background(), process.Spec{Argv: []string{ps, "-NoProfile", "-NonInteractive", "-Command", "[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()"}, Root: r.source, Cwd: ".", ResultDir: filepath.Join(dir, "capture"), Env: r.childEnv(), Timeout: budget, OutputLimit: 1024})
+	res, e := r.Run(context.Background(), process.Spec{Argv: argv, Root: r.source, Cwd: ".", ResultDir: filepath.Join(dir, "capture"), Env: r.childEnv(), Timeout: budget, OutputLimit: 1024})
 	check := NativeCheck{Commanded: true, Result: res, Err: e}
 	if e != nil || res.ExitCode != 0 || !res.ExitObserved || !res.CaptureComplete || !res.CleanupComplete || res.TimedOut || res.Overflow {
 		check.Reason = "NATIVE_QUERY_FAILED"
@@ -1325,7 +1708,7 @@ func nativeHost(r *Runner) NativeCheck {
 		check.Reason = "NATIVE_CAPTURE_FAILED"
 		return check
 	}
-	native := map[string]string{"X64": "amd64", "Arm64": "arm64"}[strings.TrimSpace(string(b))]
+	native := parseNativeArch(b)
 	if native == "" {
 		check.Reason = "NATIVE_ARCH_UNKNOWN"
 		return check

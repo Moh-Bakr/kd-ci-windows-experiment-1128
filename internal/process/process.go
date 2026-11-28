@@ -31,6 +31,10 @@ type Spec struct {
 	Env                         map[string]string
 	Timeout, Grace, ReapTimeout time.Duration
 	OutputLimit                 int64
+	// TrustedBase is optional. When set (absolute, clean), the no-link ancestor check of
+	// Root and ResultDir stops at this root-supplied base (checked inclusive) instead of
+	// the volume root. Empty keeps the original volume-root walk.
+	TrustedBase string
 }
 type Result struct {
 	ExitCode                  int
@@ -44,9 +48,24 @@ type Result struct {
 	CleanupComplete           bool
 }
 
+// IsLinkMode reports a symlink or an irregular file mode. Go reports Windows junctions
+// (mount points) as ModeIrregular rather than ModeSymlink, so both are links here.
+func IsLinkMode(m os.FileMode) bool { return m&(os.ModeSymlink|os.ModeIrregular) != 0 }
+
 // SafePath rejects traversal and every symlink component, including the root.
 // Callers must retain exclusive ownership of the tree against concurrent mutation.
-func SafePath(root, rel string) (string, error) {
+func SafePath(root, rel string) (string, error) { return SafePathFrom("", root, rel) }
+
+// SafePathFrom is SafePath whose ancestor walk stops at trustedBase (inclusive) when
+// it is non-empty. The base must be absolute, clean, not a volume root, and an ancestor
+// of (or equal to) the target; the base itself is still required to be a real directory,
+// but its own ancestors (provider-owned, for example C:\a above RUNNER_TEMP) are not.
+func SafePathFrom(trustedBase, root, rel string) (string, error) {
+	if trustedBase != "" {
+		if !filepath.IsAbs(trustedBase) || filepath.Clean(trustedBase) != trustedBase || trustedBase == filepath.Dir(trustedBase) {
+			return "", ErrInvalid
+		}
+	}
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || filepath.IsAbs(rel) {
 		return "", ErrInvalid
 	}
@@ -58,12 +77,18 @@ func SafePath(root, rel string) (string, error) {
 		return "", ErrInvalid
 	}
 	target := filepath.Join(root, clean)
-	for p := target; ; p = filepath.Dir(p) {
-		st, e := os.Lstat(p)
-		if e != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+	if trustedBase != "" {
+		within, e := filepath.Rel(trustedBase, target)
+		if e != nil || within == ".." || strings.HasPrefix(within, ".."+string(os.PathSeparator)) {
 			return "", ErrInvalid
 		}
-		if p == filepath.Dir(p) {
+	}
+	for p := target; ; p = filepath.Dir(p) {
+		st, e := os.Lstat(p)
+		if e != nil || IsLinkMode(st.Mode()) || !st.IsDir() {
+			return "", ErrInvalid
+		}
+		if p == filepath.Dir(p) || (trustedBase != "" && p == trustedBase) {
 			break
 		}
 	}
@@ -158,14 +183,19 @@ func run(parent context.Context, s Spec, authority map[string]string) (res Resul
 	if validateArgv(s.Argv) != nil || s.Timeout <= 0 || s.Timeout > 6*time.Hour {
 		return res, ErrInvalid
 	}
-	cwd, e := SafePath(s.Root, s.Cwd)
+	cwd, e := SafePathFrom(s.TrustedBase, s.Root, s.Cwd)
 	if e != nil {
 		return res, e
 	}
-	env, e := Environment(s.Env)
+	baseEnv, npmEnv, e := splitNPMInstallEnv(s.Argv, s.Env)
 	if e != nil {
 		return res, e
 	}
+	env, e := Environment(baseEnv)
+	if e != nil {
+		return res, e
+	}
+	env = append(env, npmEnv...)
 	for k, v := range authority {
 		env = append(env, k+"="+v)
 	}
@@ -187,7 +217,7 @@ func run(parent context.Context, s Spec, authority map[string]string) (res Resul
 	if !filepath.IsAbs(s.ResultDir) || filepath.Clean(s.ResultDir) != s.ResultDir {
 		return res, ErrInvalid
 	}
-	if _, e = SafePath(filepath.Dir(s.ResultDir), "."); e != nil {
+	if _, e = SafePathFrom(s.TrustedBase, filepath.Dir(s.ResultDir), "."); e != nil {
 		return res, e
 	}
 	if e = makePrivateDir(s.ResultDir); e != nil {
