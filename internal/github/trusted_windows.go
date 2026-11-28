@@ -43,7 +43,7 @@ func trustedPathAssessment(path string) (bool, int) {
 		}
 		phase = 100 + depth*10 + 3
 		ownerID := owner.String()
-		if ownerID != uid && ownerID != "S-1-5-18" && ownerID != "S-1-5-32-544" && ownerID != "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" {
+		if !isTrustedWindowsPrincipal(ownerID, uid) {
 			return false, phase
 		}
 		phase = 100 + depth*10 + 4
@@ -70,7 +70,7 @@ func trustedPathAssessment(path string) (bool, int) {
 			}
 			write := pathMutationRights(info.IsDir())
 			phase = 100 + depth*10 + 6
-			if uint32(ace.Mask)&write != 0 && sid != uid && sid != "S-1-5-18" && sid != "S-1-5-32-544" && sid != ownerID {
+			if uint32(ace.Mask)&write != 0 && !isTrustedWindowsPrincipal(sid, uid) && sid != ownerID {
 				return false, phase
 			}
 		}
