@@ -1,0 +1,27 @@
+name: git-probe
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        type: choice
+        options: [amd64, arm64]
+        required: true
+permissions: {}
+jobs:
+  probe:
+    runs-on: ${{ inputs.architecture == 'amd64' && 'windows-2025' || 'windows-11-arm' }}
+    timeout-minutes: 10
+    steps:
+      - name: Record runner Git binding
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Split-Path (Split-Path (Get-Command git).Source -Parent) -Parent
+          $files = @('cmd\git.exe','mingw64\bin\git.exe','mingw64\libexec\git-core\git-remote-https.exe') + (Get-ChildItem (Join-Path $root 'mingw64\bin') -Filter 'libcurl*.dll' | ForEach-Object { 'mingw64\bin\' + $_.Name })
+          $out = [ordered]@{ arch = $env:PROCESSOR_ARCHITECTURE; runner_os = $env:ImageOS; image_version = $env:ImageVersion; git_on_path = (Get-Command git).Source; git_root = $root; files = @() }
+          foreach ($f in $files) { $p = Join-Path $root $f; if (Test-Path -LiteralPath $p -PathType Leaf) { $out.files += [ordered]@{ path = $p; sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant(); size = (Get-Item -LiteralPath $p).Length } } }
+          $out.version_mingw = (& (Join-Path $root 'mingw64\bin\git.exe') --version)
+          $out.version_path = (& git --version)
+          $json = $out | ConvertTo-Json -Depth 5
+          Write-Output $json
+          $json | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'git-binding.json') -Encoding utf8
