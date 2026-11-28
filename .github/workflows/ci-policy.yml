@@ -1,0 +1,87 @@
+name: CI policy
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      kit_sha:
+        type: string
+        required: true
+permissions: {}
+cache-mode: none
+jobs:
+  policy:
+    name: ci-policy
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Kit
+        uses: $/.github/actions/kit-bootstrap
+        with:
+          kit-sha: ${{ inputs.kit_sha || github.sha }}
+          policy-only: 'true'
+      - name: Caller tree
+        uses: $/.github/actions/caller-checkout
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+      - name: Tools
+        uses: $/.github/actions/policy-tools
+      - name: Source-free checks
+        shell: bash
+        working-directory: public-control
+        env:
+          GOTOOLCHAIN: local
+          REVIEWED_KIT_SHA: ${{ inputs.kit_sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          go test ./...
+          go vet ./...
+          python3 -B -m unittest discover -s tests/integration -p 'test_*.py'
+          python3 -I -B -m unittest discover -s packs/linux-debian/lock-source-tools -p 'test_*.py'
+          python3 -B tests/policy/layout.py --root ../caller-control
+          python3 -B tests/policy/immutable_actions.py --root ../caller-control --kit-sha "$REVIEWED_KIT_SHA"
+          python3 -B tests/policy/immutable_actions.py
+          python3 -B tests/policy/layout.py
+          python3 -B tests/policy/workflow_lint.py --actionlint "$RUNNER_TEMP/policy-tools/actionlint"
+          python3 -B tests/policy/workflow_lint.py --root ../caller-control --actionlint "$RUNNER_TEMP/policy-tools/actionlint"
+          python3 -B tests/policy/workflow_lock.py --root ../caller-control --tool "$RUNNER_TEMP/policy-tools/gh-actions-lock" --kit-sha "$REVIEWED_KIT_SHA"
+          python3 -B tests/policy/public_tree_scan.py --root ../caller-control
+          python3 -B tests/policy/public_tree_scan.py --root .
+          mapfile -t caller_workflows < <(python3 -B tests/policy/layout.py --root ../caller-control --workflow-paths)
+          mapfile -t caller_actions < <(python3 -B tests/policy/layout.py --root ../caller-control --action-paths)
+          (cd ../caller-control && "$RUNNER_TEMP/policy-tools/zizmor" --no-progress --no-config "${caller_workflows[@]}" "${caller_actions[@]}")
+          mapfile -t workflows < <(python3 -B tests/policy/layout.py --workflow-paths)
+          "$RUNNER_TEMP/policy-tools/zizmor" --no-progress "${workflows[@]}" .github/actions
+          python3 -B tests/policy/workflow_lock.py --root . --tool "$RUNNER_TEMP/policy-tools/gh-actions-lock" --kit-sha "$REVIEWED_KIT_SHA"
+
+  lock-tools-qualification:
+    if: ${{ github.repository == 'keeldock-platform/ci-kit' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI_KIT_SHA: ${{ github.sha }}
+    steps:
+      - name: Kit
+        uses: $/.github/actions/kit-bootstrap
+        with:
+          kit-sha: ${{ github.sha }}
+          policy-only: 'true'
+      - name: Qualify exact public tools
+        uses: $/.github/actions/lock-source-tools
+        with:
+          mode: qualify
+      - name: Publish source-free tool metadata only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lock-tools-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-lock-tools-qualification.json
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: false
+          include-hidden-files: false
+          compression-level: 0

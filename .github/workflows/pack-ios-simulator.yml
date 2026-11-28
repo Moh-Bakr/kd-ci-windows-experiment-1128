@@ -1,0 +1,14 @@
+name: Pack ios-simulator — not admitted yet
+on:
+  workflow_call:
+permissions: {}
+cache-mode: none
+jobs:
+  pack-ios-simulator:
+    name: pack-ios-simulator
+    if: github.repository == '' # not admitted yet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Not admitted yet
+        run: echo 'Not admitted yet'

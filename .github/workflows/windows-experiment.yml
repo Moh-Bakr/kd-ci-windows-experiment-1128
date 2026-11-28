@@ -1,0 +1,349 @@
+name: Isolated Windows public Kit experiment
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        type: choice
+        required: true
+        options: [amd64, arm64]
+permissions: {}
+concurrency:
+  group: windows-experiment-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.architecture }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    if: github.repository == 'Moh-Bakr/kd-ci-windows-experiment-1128' && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/experiment/ci-windows-')
+    environment: ci-windows-${{ inputs.architecture }}
+    runs-on: ${{ inputs.architecture == 'amd64' && 'windows-2025' || 'windows-11-arm' }}
+    timeout-minutes: 20
+    permissions: {}
+    env:
+      ARCHITECTURE: ${{ inputs.architecture }}
+      EXPERIMENT_EXPECTED_SHA: ${{ vars.EXPERIMENT_EXPECTED_SHA }}
+      EXPERIMENT_BOOTSTRAP_SHA256: ${{ vars.EXPERIMENT_BOOTSTRAP_SHA256 }}
+      EXPERIMENT_BOOTSTRAP_MANIFEST_SHA256: ${{ vars.EXPERIMENT_BOOTSTRAP_MANIFEST_SHA256 }}
+      EXPECTED_SOURCE_MAP_SHA256: ${{ vars.EXPERIMENT_SCAFFOLD_SHA256 }}
+      EXPERIMENT_GIT_PATH: ${{ vars.EXPERIMENT_GIT_PATH }}
+      EXPERIMENT_GIT_SHA256: ${{ vars.EXPERIMENT_GIT_SHA256 }}
+      EXPERIMENT_GIT_VERSION: ${{ vars.EXPERIMENT_GIT_VERSION }}
+      EXPERIMENT_DEADLINE: ${{ vars.EXPERIMENT_DEADLINE }}
+    steps:
+      - name: Trusted dispatch and protected result root
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:GITHUB_REPOSITORY -cne 'Moh-Bakr/kd-ci-windows-experiment-1128' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:GITHUB_REF -cnotmatch '^refs/heads/experiment/ci-windows-[A-Za-z0-9._-]+$' -or $env:ARCHITECTURE -cnotin @('amd64','arm64')) { throw 'BOUNDARY_REFUSAL' }
+          function ConvertTo-StrictUtcDeadline([string]$Value){
+            $parsed=[DateTimeOffset]::MinValue
+            if($Value -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z' -or -not [DateTimeOffset]::TryParseExact($Value,"yyyy-MM-dd'T'HH:mm:ss'Z'",[Globalization.CultureInfo]::InvariantCulture,([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal),[ref]$parsed)){throw 'DEADLINE_FORMAT_REFUSAL'}
+            return $parsed
+          }
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_SHA -cne $env:EXPERIMENT_EXPECTED_SHA) { throw 'ROOT_EXPECTED_SHA_REFUSAL' }
+          if ($env:EXPERIMENT_BOOTSTRAP_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXPERIMENT_BOOTSTRAP_MANIFEST_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXPECTED_SOURCE_MAP_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXPERIMENT_GIT_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or $env:EXPERIMENT_GIT_VERSION -cnotmatch '^git version [0-9]+\.[0-9]+\.[0-9]+(\.windows\.[0-9]+)?$' -or -not [IO.Path]::IsPathRooted($env:EXPERIMENT_GIT_PATH) -or $env:EXPERIMENT_DEADLINE -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z') { throw 'ROOT_BINDINGS_REQUIRED' }
+          try{[void](ConvertTo-StrictUtcDeadline $env:EXPERIMENT_DEADLINE)}catch{throw 'ROOT_BINDINGS_REQUIRED'}
+          $run="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:ARCHITECTURE"
+          $result=Join-Path $env:RUNNER_TEMP "kd-windows-experiment/$run"
+          $cur=[IO.DirectoryInfo]$result;while($null -ne $cur){if((Test-Path -LiteralPath $cur.FullName) -and ((Get-Item -LiteralPath $cur.FullName -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'RESULT_PARENT_REPARSE_REFUSAL'};if($cur.FullName -ceq $env:RUNNER_TEMP){break};$cur=$cur.Parent}
+          if (Test-Path -LiteralPath $result) { throw 'RESULT_ROOT_REUSED' }
+          New-Item -ItemType Directory -Path $result | Out-Null
+          $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl=[Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetOwner($sid)
+          $acl.SetAccessRuleProtection($true,$false)
+          $rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit),[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow)
+          $acl.AddAccessRule($rule)
+          [System.IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($result),$acl)
+          $actual=[System.IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($result))
+          $rules=@($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+          function Test-WorkflowAclSnapshot($Snapshot,[string]$ExpectedSid){return ($Snapshot.Protected -eq $true -and $Snapshot.OwnerSid -ceq $ExpectedSid -and @($Snapshot.Rules).Count -eq 1 -and $Snapshot.Rules[0].Sid -ceq $ExpectedSid -and $Snapshot.Rules[0].Allow -eq $true -and $Snapshot.Rules[0].FullControl -eq $true -and $Snapshot.Rules[0].Inherited -eq $false)}
+          $snapshot=[ordered]@{Protected=$actual.AreAccessRulesProtected;OwnerSid=$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value;Rules=@($rules|ForEach-Object{[ordered]@{Sid=$_.IdentityReference.Value;Allow=($_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow);FullControl=($_.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl);Inherited=$_.IsInherited}})}
+          if(-not (Test-WorkflowAclSnapshot $snapshot $sid.Value) -or ((Get-Item -LiteralPath $result -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'RESULT_ROOT_ACL_OR_REPARSE_REFUSAL'}
+          $identity=[ordered]@{repo=$env:GITHUB_REPOSITORY;sha=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;attempt=[string]$env:GITHUB_RUN_ATTEMPT;arch=$env:ARCHITECTURE}
+          $marker=[ordered]@{schema_version=1;identity=$identity;state='NOT_STARTED'}
+          $mb=[Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json $marker -Compress -Depth 4))
+          $mf=[IO.File]::Open((Join-Path $result 'driver-settlement.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);try{$mf.Write($mb,0,$mb.Length)}finally{$mf.Dispose()}
+      - name: Anonymous bounded bootstrap download and hash verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
+          $repo='Moh-Bakr/kd-ci-windows-experiment-1128'
+          $S=$env:GITHUB_SHA
+          if ($env:GITHUB_REPOSITORY -cne $repo -or $S -cnotmatch '^[0-9a-f]{40}$' -or $S -cne $env:EXPERIMENT_EXPECTED_SHA -or $env:ARCHITECTURE -cnotin @('amd64','arm64')) { throw 'BOOTSTRAP_BOUNDARY_REFUSAL' }
+          $run="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:ARCHITECTURE"
+          $result=Join-Path $env:RUNNER_TEMP "kd-windows-experiment/$run"
+          $cur=[IO.DirectoryInfo]$result;while($null -ne $cur){if(-not (Test-Path -LiteralPath $cur.FullName) -or ((Get-Item -LiteralPath $cur.FullName -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'BOOTSTRAP_ROOT_REFUSAL'};if($cur.FullName -ceq $env:RUNNER_TEMP){break};$cur=$cur.Parent}
+          $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+          function New-ProtectedFileStream([string]$Path){
+            $security=[Security.AccessControl.FileSecurity]::new()
+            $security.SetOwner($sid)
+            $security.SetAccessRuleProtection($true,$false)
+            $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+            return [System.IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path),[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,65536,[IO.FileOptions]::None,$security)
+          }
+          function ConvertTo-StrictUtcDeadline([string]$Value){
+            $parsed=[DateTimeOffset]::MinValue
+            if($Value -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z' -or -not [DateTimeOffset]::TryParseExact($Value,"yyyy-MM-dd'T'HH:mm:ss'Z'",[Globalization.CultureInfo]::InvariantCulture,([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal),[ref]$parsed)){throw 'DEADLINE_FORMAT_REFUSAL'}
+            return $parsed
+          }
+          function Assert-DownloadHash([string]$Actual,[string]$Expected,[string]$Token){if($Actual -cnotmatch '^[0-9a-f]{64}$' -or $Actual -cne $Expected){throw $Token}}
+          # The one production HTTP handler policy: no redirects, proxy, cookies or credentials,
+          # no decompression, ordinary TLS validation (no callback), response headers capped at 64 KiB
+          # (MaxResponseHeadersLength is in kilobytes).
+          function New-BootstrapHandler{
+            $handler=[Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect=$false;$handler.UseProxy=$false;$handler.UseCookies=$false;$handler.UseDefaultCredentials=$false;$handler.Credentials=$null;$handler.PreAuthenticate=$false;$handler.AutomaticDecompression=[Net.DecompressionMethods]::None;$handler.MaxResponseHeadersLength=64
+            return $handler
+          }
+          # One bounded, anonymous byte transfer over the supplied handler: one deadline over headers and body.
+          # Tests inject a fake handler and a fake URL pattern here; production only reaches it through
+          # Save-BoundedPublicFile, which fixes the real host pattern and the real handler.
+          function Save-BoundedFileOverHandler([string]$Url,[string]$UrlPattern,[string]$Destination,[long]$MaxBytes,[long]$ExactSize,[Net.Http.HttpMessageHandler]$Handler){
+            if($Url -cnotmatch $UrlPattern -or $Url -cmatch '[^:]//' -or $Url -cmatch '(^|/)\.\.?(/|$)'){throw 'BOOTSTRAP_URL_REFUSAL'}
+            $limit=[DateTimeOffset]::UtcNow.AddMinutes(3)
+            $overall=(ConvertTo-StrictUtcDeadline $env:EXPERIMENT_DEADLINE).AddSeconds(-150)
+            if($overall -lt $limit){$limit=$overall}
+            $remaining=$limit-[DateTimeOffset]::UtcNow
+            if($remaining -le [TimeSpan]::Zero){throw 'BOOTSTRAP_DEADLINE_REFUSAL'}
+            $client=[Net.Http.HttpClient]::new($Handler,$true)
+            $client.Timeout=[Threading.Timeout]::InfiniteTimeSpan
+            $cts=[Threading.CancellationTokenSource]::new()
+            $cts.CancelAfter($remaining)
+            $request=$null;$response=$null;$stream=$null;$file=$null;$sha=$null;$complete=$false
+            try{
+              $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get,[Uri]::new($Url))
+              [void]$request.Headers.TryAddWithoutValidation('User-Agent','kd-ci-bootstrap/1')
+              $response=$client.SendAsync($request,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token).GetAwaiter().GetResult()
+              if([int]$response.StatusCode -ne 200){throw 'BOOTSTRAP_STATUS_REFUSAL'}
+              $declared=$response.Content.Headers.ContentLength
+              if($null -ne $declared -and ($declared -gt $MaxBytes -or ($ExactSize -gt 0 -and $declared -ne $ExactSize))){throw 'BOOTSTRAP_LENGTH_REFUSAL'}
+              $stream=$response.Content.ReadAsStreamAsync($cts.Token).GetAwaiter().GetResult()
+              $file=New-ProtectedFileStream $Destination
+              $sha=[Security.Cryptography.SHA256]::Create()
+              $buffer=[byte[]]::new(65536);$total=[long]0
+              while($true){
+                $read=$stream.ReadAsync($buffer,0,$buffer.Length,$cts.Token).GetAwaiter().GetResult()
+                if($read -le 0){break}
+                $total+=$read
+                if($total -gt $MaxBytes){throw 'BOOTSTRAP_OVERSIZE_REFUSAL'}
+                $file.Write($buffer,0,$read);[void]$sha.TransformBlock($buffer,0,$read,$null,0)
+              }
+              [void]$sha.TransformFinalBlock([byte[]]::new(0),0,0)
+              $file.Flush($true)
+              if($total -eq 0 -or ($null -ne $declared -and $total -ne $declared) -or ($ExactSize -gt 0 -and $total -ne $ExactSize)){throw 'BOOTSTRAP_TRUNCATION_REFUSAL'}
+              $complete=$true
+              return [pscustomobject]@{Size=$total;SHA256=[Convert]::ToHexString($sha.Hash).ToLowerInvariant()}
+            } catch {
+              $message=$_.Exception.Message
+              if($message -cmatch '^BOOTSTRAP_[A-Z_]+$'){throw $message}
+              throw 'BOOTSTRAP_TRANSFER_FAILED'
+            } finally {
+              foreach($d in @($file,$stream,$response,$request,$client,$Handler,$cts,$sha)){if($null -ne $d){$d.Dispose()}}
+              if(-not $complete -and (Test-Path -LiteralPath $Destination)){Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue}
+            }
+          }
+          function Save-BoundedPublicFile([string]$Url,[string]$Destination,[long]$MaxBytes,[long]$ExactSize){
+            $pattern='^https://raw\.githubusercontent\.com/Moh-Bakr/kd-ci-windows-experiment-1128/[0-9a-f]{40}/[A-Za-z0-9._/-]+$'
+            if($Url -cnotmatch $pattern -or $Url -cmatch '[^:]//' -or $Url -cmatch '(^|/)\.\.?(/|$)'){throw 'BOOTSTRAP_URL_REFUSAL'}
+            return Save-BoundedFileOverHandler $Url $pattern $Destination $MaxBytes $ExactSize (New-BootstrapHandler)
+          }
+          $bootstrap=Join-Path $result 'bootstrap'
+          if(Test-Path -LiteralPath $bootstrap){throw 'BOOTSTRAP_DIRECTORY_REUSED'}
+          New-Item -ItemType Directory -Path $bootstrap | Out-Null
+          $acl=[Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetOwner($sid)
+          $acl.SetAccessRuleProtection($true,$false)
+          $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit),[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+          [System.IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($bootstrap),$acl)
+          $origin="https://raw.githubusercontent.com/$repo/$S/"
+          $manifest=Save-BoundedPublicFile ($origin+'experiment/bootstrap-binaries.json') (Join-Path $bootstrap 'bootstrap-binaries.json') 1048576 0
+          Assert-DownloadHash $manifest.SHA256 $env:EXPERIMENT_BOOTSTRAP_MANIFEST_SHA256 'BOOTSTRAP_MANIFEST_HASH_REFUSAL'
+          $m=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes((Join-Path $bootstrap 'bootstrap-binaries.json')))|ConvertFrom-Json -ErrorAction Stop
+          $entry=$m.binaries.("windows-$env:ARCHITECTURE")
+          $driverSize=[long]$entry.size
+          if(($m.schema_version -isnot [int] -and $m.schema_version -isnot [long]) -or $m.schema_version -ne 2 -or $m.acquisition_mode -cne 'anonymous_https' -or $entry.path -cne ".experiment-tools/windows-$env:ARCHITECTURE/driver.exe" -or $entry.sha256 -cne $env:EXPERIMENT_BOOTSTRAP_SHA256 -or $entry.target_os -cne 'windows' -or $entry.target_arch -cne $env:ARCHITECTURE -or $entry.native_qualification -ne $false -or $driverSize -lt 1 -or $driverSize -gt 67108864 -or $m.source.kit_base -cne '0d5b59ec236ac00aff2f173657adaa1e3c73ceb7' -or $m.source.fixture_tree -cne '37aae020ce764932064e1cd3f5e766e65b6f001f' -or $m.source.diagnostic_sha256 -cne '35e31cc5ba05d9934372ea92cfa0f04e765da3b540611e5099a054f05a9d5b8a' -or $m.source.inventory_sha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'BOOTSTRAP_MANIFEST_BINDING_REFUSAL'}
+          $driver=Save-BoundedPublicFile ($origin+$entry.path) (Join-Path $bootstrap 'driver.exe') 67108864 $driverSize
+          Assert-DownloadHash $driver.SHA256 $env:EXPERIMENT_BOOTSTRAP_SHA256 'BOOTSTRAP_DRIVER_HASH_REFUSAL'
+          $inventory=Save-BoundedPublicFile ($origin+'experiment/source-inventory.json') (Join-Path $bootstrap 'source-inventory.json') 1048576 0
+          Assert-DownloadHash $inventory.SHA256 $m.source.inventory_sha256 'BOOTSTRAP_INVENTORY_HASH_REFUSAL'
+          Write-Output 'BOOTSTRAP_FILES_VERIFIED'
+      - name: Install pinned SDKs
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.4'
+          check-latest: false
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26.8.1'
+          check-latest: false
+      - name: Launch only the verified prebuilt driver
+        shell: pwsh
+        env:
+          EXPECTED_REF: ${{ github.ref }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $repo='Moh-Bakr/kd-ci-windows-experiment-1128'
+          if ($env:GITHUB_REPOSITORY -cne $repo -or $env:GITHUB_SHA -cne $env:EXPERIMENT_EXPECTED_SHA -or $env:EXPECTED_REF -cne $env:GITHUB_REF -or $env:ARCHITECTURE -cnotin @('amd64','arm64')) { throw 'LAUNCH_BOUNDARY_REFUSAL' }
+          $arch=$env:ARCHITECTURE
+          $native=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          if(($arch -ceq 'amd64' -and $native -cne 'X64') -or ($arch -ceq 'arm64' -and $native -cne 'Arm64')){throw 'NATIVE_ARCH_REFUSAL'}
+          $run="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$arch"
+          $root=Join-Path $env:RUNNER_TEMP "kd-windows-experiment/$run"
+          if([IO.Path]::GetFileName($root) -cne $run -or -not (Test-Path -LiteralPath $root -PathType Container)){throw 'LAUNCH_ROOT_REFUSAL'}
+          $cur=[IO.DirectoryInfo]$root;while($null -ne $cur){if((Get-Item -LiteralPath $cur.FullName -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'LAUNCH_REPARSE_REFUSAL'};if($cur.FullName -ceq $env:RUNNER_TEMP){break};$cur=$cur.Parent}
+          $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl=[System.IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($root));$rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+          if(-not $acl.AreAccessRulesProtected -or $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid.Value -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -cne $sid.Value -or $rules[0].AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $rules[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or $rules[0].IsInherited){throw 'LAUNCH_ACL_REFUSAL'}
+          function New-ProtectedFileStream([string]$Path){
+            $security=[Security.AccessControl.FileSecurity]::new()
+            $security.SetOwner($sid)
+            $security.SetAccessRuleProtection($true,$false)
+            $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
+            return [System.IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path),[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,65536,[IO.FileOptions]::None,$security)
+          }
+          function Write-ExclusiveJson([string]$Path,$Value){
+            $bytes=[Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $Value -Compress -Depth 12))
+            $stream=New-ProtectedFileStream $Path
+            try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
+          }
+          function Update-SettlementMarker([string]$Path,$Marker){
+            $temp="$Path.$([guid]::NewGuid().ToString('N')).tmp"
+            try{Write-ExclusiveJson $temp $Marker;[IO.File]::Move($temp,$Path,$true)}finally{if(Test-Path -LiteralPath $temp){Remove-Item -LiteralPath $temp -Force}}
+          }
+          function ConvertTo-StrictUtcDeadline([string]$Value){
+            $parsed=[DateTimeOffset]::MinValue
+            if($Value -cnotmatch '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z' -or -not [DateTimeOffset]::TryParseExact($Value,"yyyy-MM-dd'T'HH:mm:ss'Z'",[Globalization.CultureInfo]::InvariantCulture,([Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal),[ref]$parsed)){throw 'DEADLINE_FORMAT_REFUSAL'}
+            return $parsed
+          }
+          function Test-LaunchDeadline([string]$Deadline,[DateTimeOffset]$Now,[int]$ReserveSeconds){
+            try{$end=ConvertTo-StrictUtcDeadline $Deadline;$left=($end-$Now.ToUniversalTime()).TotalSeconds;return ($left -gt $ReserveSeconds -and $left -le 1200)}catch{return $false}
+          }
+          function Get-ExplicitEnvironment([string]$ResultRoot,[string]$SystemRootPath,[string[]]$ToolPaths){
+            if(-not [IO.Path]::IsPathRooted($ResultRoot) -or -not [IO.Path]::IsPathRooted($SystemRootPath)){throw 'ENVIRONMENT_PATH_REFUSAL'}
+            $dirs=[Collections.Generic.List[string]]::new()
+            foreach($tool in $ToolPaths){
+              if(-not [IO.Path]::IsPathRooted($tool) -or -not (Test-Path -LiteralPath $tool -PathType Leaf)){throw 'TOOL_PATH_REFUSAL'}
+              $dir=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($tool));if(-not $dirs.Contains($dir)){$dirs.Add($dir)}
+            }
+            $system32=Join-Path ([IO.Path]::GetFullPath($SystemRootPath)) 'System32';if(-not $dirs.Contains($system32)){$dirs.Add($system32)}
+            return [ordered]@{PATH=($dirs -join ';');SYSTEMROOT=[IO.Path]::GetFullPath($SystemRootPath);WINDIR=[IO.Path]::GetFullPath($SystemRootPath);TEMP=[IO.Path]::GetFullPath($ResultRoot);TMP=[IO.Path]::GetFullPath($ResultRoot)}
+          }
+          function Test-DriverParentContract([System.Collections.IDictionary]$Environment,[string]$Root){
+            $keys=@($Environment.Keys|ForEach-Object{([string]$_).ToUpperInvariant()}|Sort-Object)
+            if($keys.Count -ne 5 -or ($keys -join ',') -cne 'PATH,SYSTEMROOT,TEMP,TMP,WINDIR'){return $false}
+            foreach($child in @('home','tmp','go-cache','go-mod-cache','source','git-template','git-hooks','ledger.json','bootstrap.json')){if(Test-Path -LiteralPath (Join-Path $Root $child)){return $false}}
+            if(@(Get-ChildItem -LiteralPath $Root -Force -Filter 'stage-*').Count -ne 0){return $false}
+            return $true
+          }
+          function Invoke-Driver([string]$Binary,[string[]]$ArgumentVector,[System.Collections.IDictionary]$Environment,[string]$WorkingDirectory,[int]$TimeoutMilliseconds,[int]$SettlementMilliseconds=5000){
+            if(-not [IO.Path]::IsPathRooted($Binary) -or -not [IO.Path]::IsPathRooted($WorkingDirectory) -or $TimeoutMilliseconds -le 0 -or $SettlementMilliseconds -le 0){throw 'DRIVER_ADAPTER_INPUT_REFUSAL'}
+            $process=[Diagnostics.Process]::new();$exitObserved=$false;$timedOut=$false;$exitCode=$null;$killRequested=$false
+            try{
+              $start=[Diagnostics.ProcessStartInfo]::new();$start.FileName=$Binary;$start.WorkingDirectory=[IO.Path]::GetFullPath($WorkingDirectory)
+              $start.UseShellExecute=$false;$start.RedirectStandardOutput=$false;$start.RedirectStandardError=$false
+              $start.Environment.Clear()
+              foreach($key in $Environment.Keys){$start.Environment[[string]$key]=[string]$Environment[$key]}
+              foreach($argument in $ArgumentVector){[void]$start.ArgumentList.Add([string]$argument)}
+              $process.StartInfo=$start
+              if(-not $process.Start()){throw 'DRIVER_START_FAILED'}
+              if($process.WaitForExit($TimeoutMilliseconds)){$exitObserved=$true;$process.WaitForExit();$exitCode=$process.ExitCode}
+              else{
+                $timedOut=$true
+                try{$process.Kill($true);$killRequested=$true}catch{$killRequested=$false}
+                if($process.WaitForExit($SettlementMilliseconds)){$exitObserved=$true;$process.WaitForExit();try{$exitCode=$process.ExitCode}catch{$exitCode=$null}}
+              }
+              return [pscustomobject]@{ExitObserved=$exitObserved;ExitCode=$exitCode;TimedOut=$timedOut;KillRequested=$killRequested}
+            }finally{$process.Dispose()}
+          }
+          if(-not (Test-LaunchDeadline $env:EXPERIMENT_DEADLINE ([DateTimeOffset]::UtcNow) 120)){throw 'DEADLINE_BEFORE_LAUNCH'}
+          $entries=@(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)
+          if(@($entries|Where-Object{$_.Name -cnotin @('bootstrap','driver-settlement.json') -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}).Count -ne 0){throw 'RESULT_ROOT_CONTENT_REFUSAL'}
+          $bootstrap=Join-Path $root 'bootstrap'
+          $files=@(Get-ChildItem -LiteralPath $bootstrap -Force -ErrorAction Stop)
+          if($files.Count -ne 3 -or @($files|Where-Object{$_.Name -cnotin @('bootstrap-binaries.json','driver.exe','source-inventory.json') -or ($_.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))}).Count -ne 0){throw 'BOOTSTRAP_CONTENT_REFUSAL'}
+          $binary=Join-Path $bootstrap 'driver.exe';$manifestPath=Join-Path $bootstrap 'bootstrap-binaries.json';$inventoryPath=Join-Path $bootstrap 'source-inventory.json'
+          $driverHash=(Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifestHash=(Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $inventoryHash=(Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $m=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($manifestPath))|ConvertFrom-Json -ErrorAction Stop
+          if($driverHash -cne $env:EXPERIMENT_BOOTSTRAP_SHA256 -or $manifestHash -cne $env:EXPERIMENT_BOOTSTRAP_MANIFEST_SHA256 -or $inventoryHash -cne $m.source.inventory_sha256){throw 'BOOTSTRAP_REVERIFY_REFUSAL'}
+          $driverSize=(Get-Item -LiteralPath $binary).Length;$manifestSize=(Get-Item -LiteralPath $manifestPath).Length;$inventorySize=(Get-Item -LiteralPath $inventoryPath).Length
+          $git=[IO.Path]::GetFullPath($env:EXPERIMENT_GIT_PATH)
+          if($git -cne $env:EXPERIMENT_GIT_PATH -or -not (Test-Path -LiteralPath $git -PathType Leaf) -or ((Get-Item -LiteralPath $git -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-FileHash -LiteralPath $git -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:EXPERIMENT_GIT_SHA256){throw 'GIT_BINDING_REFUSAL'}
+          $tools=[ordered]@{}
+          foreach($name in @('go','node')){
+            $command=Get-Command ($name+'.exe') -ErrorAction Stop
+            if(-not [IO.Path]::IsPathRooted($command.Source) -or -not (Test-Path -LiteralPath $command.Source -PathType Leaf) -or ((Get-Item -LiteralPath $command.Source -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'TOOL_PATH_REFUSAL'}
+            $tools[$name]=[IO.Path]::GetFullPath($command.Source)
+          }
+          $tools['git']=$git
+          $environment=Get-ExplicitEnvironment $root $env:SystemRoot @($tools.go,$tools.node,$tools.git)
+          if(-not (Test-DriverParentContract $environment $root)){throw 'DRIVER_PARENT_CONTRACT_REFUSAL'}
+          $fixtureTree='37aae020ce764932064e1cd3f5e766e65b6f001f';$diagnostic='35e31cc5ba05d9934372ea92cfa0f04e765da3b540611e5099a054f05a9d5b8a'
+          $identity=[ordered]@{repo=$repo;sha=$env:GITHUB_SHA;ref=$env:GITHUB_REF;run_id=[string]$env:GITHUB_RUN_ID;attempt=[string]$env:GITHUB_RUN_ATTEMPT;arch=$arch;fixture_tree=$fixtureTree;diagnostic_sha256=$diagnostic;scaffold_sha256=$env:EXPECTED_SOURCE_MAP_SHA256}
+          $vector=@('--repo',$repo,'--sha',$env:GITHUB_SHA,'--ref',$env:GITHUB_REF,'--run-id',[string]$env:GITHUB_RUN_ID,'--attempt',[string]$env:GITHUB_RUN_ATTEMPT,'--arch',$arch,'--result-root',$root,'--bootstrap-receipt',(Join-Path $root 'bootstrap.json'),'--go',$tools.go,'--node',$tools.node,'--git',$tools.git,'--git-sha256',$env:EXPERIMENT_GIT_SHA256,'--git-version',$env:EXPERIMENT_GIT_VERSION,'--fixture-tree',$fixtureTree,'--diagnostic-sha256',$diagnostic,'--scaffold-sha256',$env:EXPECTED_SOURCE_MAP_SHA256,'--manifest-sha256',$manifestHash,'--binary-sha256',$driverHash,'--inventory-sha256',$inventoryHash,'--deadline',$env:EXPERIMENT_DEADLINE)
+          $receipt=[ordered]@{
+            schema_version=2;contract='keeldock.windows-experiment.anonymous-acquisition.v1';acquisition_mode='anonymous_https';identity=$identity;tools=$tools;result_root=$root;deadline=$env:EXPERIMENT_DEADLINE
+            bootstrap=[ordered]@{origin="https://raw.githubusercontent.com/$repo/$($env:GITHUB_SHA)/";manifest=[ordered]@{path='bootstrap/bootstrap-binaries.json';sha256=$manifestHash;size=[long]$manifestSize};driver=[ordered]@{path='bootstrap/driver.exe';sha256=$driverHash;size=[long]$driverSize};inventory=[ordered]@{path='bootstrap/source-inventory.json';sha256=$inventoryHash;size=[long]$inventorySize}}
+            credentials=[ordered]@{custom_secrets=0;ssh_key='NOT_CREATED';deploy_key='NOT_CREATED';environment_secret='NOT_CREATED';status_write='NOT_CREATED';child_token_forwarding='EXCLUDED'}
+            bootstrap_verdict='PASS';source_verification='PENDING_DRIVER';owner_cleanup='PENDING';provider_identity_cleanup='PENDING'}
+          $markerPath=Join-Path $root 'driver-settlement.json'
+          $markerIdentity=[ordered]@{repo=$repo;sha=$env:GITHUB_SHA;run_id=[string]$env:GITHUB_RUN_ID;attempt=[string]$env:GITHUB_RUN_ATTEMPT;arch=$arch}
+          $existing=Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop|ConvertFrom-Json -ErrorAction Stop
+          if($existing.schema_version -ne 1 -or $existing.state -cne 'NOT_STARTED' -or $existing.identity.repo -cne $repo -or $existing.identity.sha -cne $env:GITHUB_SHA -or $existing.identity.run_id -cne [string]$env:GITHUB_RUN_ID -or [string]$existing.identity.attempt -cne [string]$env:GITHUB_RUN_ATTEMPT -or $existing.identity.arch -cne $arch){throw 'SETTLEMENT_INITIAL_MARKER_REFUSAL'}
+          $now=[DateTimeOffset]::UtcNow
+          if(-not (Test-LaunchDeadline $env:EXPERIMENT_DEADLINE $now 90)){throw 'DEADLINE_BEFORE_DRIVER'}
+          $remaining=[int][Math]::Floor(((ConvertTo-StrictUtcDeadline $env:EXPERIMENT_DEADLINE)-$now).TotalMilliseconds-60000)
+          if($remaining -le 0){throw 'DEADLINE_BEFORE_DRIVER'}
+          $marker=[ordered]@{schema_version=1;state='UNCONFIRMED';identity=$markerIdentity}
+          Update-SettlementMarker $markerPath $marker
+          Write-ExclusiveJson (Join-Path $root 'bootstrap.json') $receipt
+          $result=Invoke-Driver $binary $vector $environment $root $remaining
+          if($result.ExitObserved){$marker.state='EXIT_OBSERVED';Update-SettlementMarker $markerPath $marker}
+          if(-not $result.ExitObserved){Write-Output 'DRIVER_SETTLEMENT_UNCONFIRMED';exit 2}
+          if($result.TimedOut){Write-Output 'DRIVER_TIMEOUT_SETTLED';exit 124}
+          exit $result.ExitCode
+      - name: Finalize run inventory
+        id: finalize
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $run="$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:ARCHITECTURE"
+          $root=Join-Path $env:RUNNER_TEMP "kd-windows-experiment/$run"
+          if(-not (Test-Path -LiteralPath $root -PathType Container)){Write-Output 'EARLY_FINALIZATION_UNAVAILABLE';exit 0}
+          if([IO.Path]::GetFileName($root) -cne $run){throw 'FINALIZER_ROOT_BASENAME_REFUSAL'};$cur=[IO.DirectoryInfo]$root;while($null -ne $cur){$entry=Get-Item -LiteralPath $cur.FullName -Force;if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'FINALIZER_ROOT_REPARSE_REFUSAL'};if($cur.FullName -ceq $env:RUNNER_TEMP){break};$cur=$cur.Parent}
+          $ledger=Join-Path $root 'ledger.json';$markerPath=Join-Path $root 'driver-settlement.json'
+          if(-not (Test-Path -LiteralPath $markerPath -PathType Leaf)){Write-Output 'SETTLEMENT_MARKER_MISSING';exit 1}
+          $m=Get-Content -LiteralPath $markerPath -Raw|ConvertFrom-Json
+          function Test-SettlementRecord($Record,$Expected){if((@($Record.PSObject.Properties.Name|Sort-Object) -join ',') -cne 'identity,schema_version,state' -or (@($Record.identity.PSObject.Properties.Name|Sort-Object) -join ',') -cne 'arch,attempt,repo,run_id,sha'){return $false};return ((($Record.schema_version -is [int]) -or ($Record.schema_version -is [long])) -and $Record.schema_version -eq 1 -and $Record.identity.repo -is [string] -and $Record.identity.repo -ceq $Expected.repo -and $Record.identity.sha -is [string] -and $Record.identity.sha -ceq $Expected.sha -and $Record.identity.run_id -is [string] -and $Record.identity.run_id -ceq $Expected.run_id -and $Record.identity.attempt -is [string] -and $Record.identity.attempt -ceq $Expected.attempt -and $Record.identity.arch -is [string] -and $Record.identity.arch -ceq $Expected.arch -and $Record.state -is [string] -and $Record.state -cin @('NOT_STARTED','UNCONFIRMED','EXIT_OBSERVED'))}
+          $expectedMarker=[ordered]@{repo=$env:GITHUB_REPOSITORY;sha=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;attempt=[string]$env:GITHUB_RUN_ATTEMPT;arch=$env:ARCHITECTURE};if(-not (Test-SettlementRecord $m $expectedMarker)){throw 'SETTLEMENT_MARKER_REFUSAL'}
+          if($m.state -ceq 'UNCONFIRMED'){Write-Output 'SETTLEMENT_UNCONFIRMED';exit 1}
+          if($m.state -ceq 'NOT_STARTED' -and (Test-Path -LiteralPath $ledger -PathType Leaf)){throw 'UNTRUSTED_PREEXISTING_LEDGER'}
+          $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl=[System.IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($root));$rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+          function Test-WorkflowAclSnapshot($Snapshot,[string]$ExpectedSid){return ($Snapshot.Protected -eq $true -and $Snapshot.OwnerSid -ceq $ExpectedSid -and @($Snapshot.Rules).Count -eq 1 -and $Snapshot.Rules[0].Sid -ceq $ExpectedSid -and $Snapshot.Rules[0].Allow -eq $true -and $Snapshot.Rules[0].FullControl -eq $true -and $Snapshot.Rules[0].Inherited -eq $false)}
+          $snapshot=[ordered]@{Protected=$acl.AreAccessRulesProtected;OwnerSid=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value;Rules=@($rules|ForEach-Object{[ordered]@{Sid=$_.IdentityReference.Value;Allow=($_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow);FullControl=($_.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl);Inherited=$_.IsInherited}})}
+          if(-not (Test-WorkflowAclSnapshot $snapshot $sid.Value)){throw 'FINALIZER_ACL_REFUSAL'}
+          if($m.state -ceq 'EXIT_OBSERVED' -and (Test-Path -LiteralPath $ledger -PathType Leaf)){
+            $d=Get-Content -LiteralPath $ledger -Raw|ConvertFrom-Json
+            $stages=@($d.stages)
+            $allPass=($d.stages -is [array]) -and $stages.Count -eq 7 -and @($stages|Where-Object{$_.state -cne 'PASS'}).Count -eq 0
+            if($d.schema_version -ne 1 -or $d.acquisition_mode -cne 'anonymous_https' -or $d.identity.repo -cne $env:GITHUB_REPOSITORY -or $d.identity.sha -cne $env:GITHUB_SHA -or $d.identity.run_id -cne $env:GITHUB_RUN_ID -or [string]$d.identity.attempt -cne [string]$env:GITHUB_RUN_ATTEMPT -or $d.identity.arch -cne $env:ARCHITECTURE -or $d.overall -cnotin @('FAIL','INCOMPLETE','PENDING_OWNER_CLEANUP') -or $d.owner_cleanup -cne 'PENDING' -or ($d.overall -ceq 'PENDING_OWNER_CLEANUP' -and ($d.test_verdict -cne 'PASS' -or -not $allPass))){throw 'DRIVER_LEDGER_IDENTITY_REFUSAL'}
+            Write-Output 'DRIVER_LEDGER_IDENTITY_BOUND';Add-Content -LiteralPath $env:GITHUB_OUTPUT 'safe_to_upload=true';exit 0
+          }
+          $stages=@('native_host','source_identity','trusted_tool_diagnostic','go_test','go_vet','go_build','planner')|ForEach-Object{[ordered]@{name=$_;state='BLOCKED';reason='LAUNCHER_OR_SETUP_INCOMPLETE'}}
+          $l=[ordered]@{schema_version=1;acquisition_mode='anonymous_https';identity=[ordered]@{repo=$env:GITHUB_REPOSITORY;sha=$env:GITHUB_SHA;ref=$env:GITHUB_REF;run_id=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;arch=$env:ARCHITECTURE;fixture_tree='37aae020ce764932064e1cd3f5e766e65b6f001f';diagnostic_sha256='35e31cc5ba05d9934372ea92cfa0f04e765da3b540611e5099a054f05a9d5b8a';scaffold_sha256=$env:EXPECTED_SOURCE_MAP_SHA256};stages=@($stages);test_verdict='INCOMPLETE';owner_cleanup='PENDING';overall='INCOMPLETE'}
+          $bytes=[Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json $l -Compress -Depth 8));$f=[IO.File]::Open($ledger,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);try{$f.Write($bytes,0,$bytes.Length)}finally{$f.Dispose()}
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT 'safe_to_upload=true'
+      - name: Upload safe receipt and ledger
+        if: always() && steps.finalize.outputs.safe_to_upload == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-experiment-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.architecture }}
+          path: |
+            ${{ runner.temp }}/kd-windows-experiment/${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.architecture }}/bootstrap.json
+            ${{ runner.temp }}/kd-windows-experiment/${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.architecture }}/ledger.json
+          if-no-files-found: warn
+          retention-days: 7
