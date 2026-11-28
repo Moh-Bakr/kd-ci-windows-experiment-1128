@@ -16,12 +16,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $root = Split-Path (Split-Path (Get-Command git).Source -Parent) -Parent
-          $files = @('cmd\git.exe','mingw64\bin\git.exe','mingw64\libexec\git-core\git-remote-https.exe') + (Get-ChildItem (Join-Path $root 'mingw64\bin') -Filter 'libcurl*.dll' | ForEach-Object { 'mingw64\bin\' + $_.Name })
-          $out = [ordered]@{ arch = $env:PROCESSOR_ARCHITECTURE; runner_os = $env:ImageOS; image_version = $env:ImageVersion; git_on_path = (Get-Command git).Source; git_root = $root; files = @() }
-          foreach ($f in $files) { $p = Join-Path $root $f; if (Test-Path -LiteralPath $p -PathType Leaf) { $out.files += [ordered]@{ path = $p; sha256 = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant(); size = (Get-Item -LiteralPath $p).Length } } }
-          $out.version_mingw = (& (Join-Path $root 'mingw64\bin\git.exe') --version)
+          $gitOnPath = (Get-Command git).Source
+          $root = Split-Path (Split-Path $gitOnPath -Parent) -Parent
+          $out = [ordered]@{ arch = $env:PROCESSOR_ARCHITECTURE; image_os = $env:ImageOS; image_version = $env:ImageVersion; git_on_path = $gitOnPath; git_root = $root; top_dirs = @(Get-ChildItem -LiteralPath $root -Directory | ForEach-Object Name); files = @() }
+          $hits = Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -in @('git.exe','git-remote-https.exe') -or $_.Name -like 'libcurl*.dll' }
+          foreach ($h in $hits) { $out.files += [ordered]@{ path = $h.FullName; sha256 = (Get-FileHash -LiteralPath $h.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); size = $h.Length; version = $(if ($h.Name -eq 'git.exe') { (& $h.FullName --version) } else { $null }) } }
           $out.version_path = (& git --version)
-          $json = $out | ConvertTo-Json -Depth 5
-          Write-Output $json
-          $json | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'git-binding.json') -Encoding utf8
+          Write-Output '=== GIT-BINDING-JSON-BEGIN'
+          Write-Output ($out | ConvertTo-Json -Depth 5 -Compress)
+          Write-Output '=== GIT-BINDING-JSON-END'
